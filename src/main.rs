@@ -6,13 +6,17 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use heritage_dbase::dbf::dbase3::{MAX_FILE_BYTES, Table};
+use heritage_dbase::runtime::dbase3::{Command as Navigation, Position, WorkArea};
 
-const USAGE: &str = "Usage:\n  heritage-dbase dbf inspect <file.dbf>\n  heritage-dbase dbf rows <file.dbf> [--deleted on|off]\n\nSupported profile: DOS dBASE III, non-memo DBF (0x03).";
+const USAGE: &str = "Usage:\n  heritage-dbase dbf inspect <file.dbf>\n  heritage-dbase dbf rows <file.dbf> [--deleted on|off]\n  heritage-dbase dbf navigate <file.dbf> <commands.prg>\n\nSupported profile: DOS dBASE III, non-memo DBF (0x03).";
+const MAX_SCRIPT_BYTES: usize = 16 * 1024;
+const MAX_COMMANDS: usize = 256;
 
 enum Command<'a> {
     Help,
     Inspect(&'a Path),
     Rows { path: &'a Path, hide_deleted: bool },
+    Navigate { path: &'a Path, script: &'a Path },
 }
 
 fn parse_args(args: &[OsString]) -> Option<Command<'_>> {
@@ -37,6 +41,12 @@ fn parse_args(args: &[OsString]) -> Option<Command<'_>> {
             Some(Command::Rows {
                 path: Path::new(path),
                 hide_deleted,
+            })
+        }
+        [dbf, navigate, path, script] if dbf == "dbf" && navigate == "navigate" => {
+            Some(Command::Navigate {
+                path: Path::new(path),
+                script: Path::new(script),
             })
         }
         _ => None,
@@ -65,22 +75,87 @@ fn run(command: Command<'_>, out: &mut impl Write) -> Result<(), Box<dyn Error>>
             writeln!(out, "{USAGE}")?;
             return Ok(());
         }
-        Command::Inspect(path) | Command::Rows { path, .. } => path,
+        Command::Inspect(path) | Command::Rows { path, .. } | Command::Navigate { path, .. } => {
+            path
+        }
     };
-    let metadata = path.metadata()?;
-    if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES as u64 {
-        return Err("input must be a regular file of at most 64 MiB".into());
-    }
-    let mut bytes = Vec::new();
-    File::open(path)?
-        .take(MAX_FILE_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
+    let bytes = read_input(path, MAX_FILE_BYTES)?;
     let table = Table::parse(&bytes)?;
 
     match command {
         Command::Inspect(_) => inspect(&table, out)?,
         Command::Rows { hide_deleted, .. } => rows(&table, hide_deleted, out)?,
+        Command::Navigate { script, .. } => navigate(&table, script, out)?,
         Command::Help => unreachable!(),
+    }
+    Ok(())
+}
+
+fn read_input(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let metadata = path.metadata()?;
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("input must be a regular file of at most {max_bytes} bytes"),
+        )
+    };
+    if !metadata.is_file() || metadata.len() > max_bytes as u64 {
+        return Err(invalid());
+    }
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(invalid());
+    }
+    Ok(bytes)
+}
+
+fn navigate(table: &Table<'_>, path: &Path, out: &mut impl Write) -> Result<(), Box<dyn Error>> {
+    let bytes = read_input(path, MAX_SCRIPT_BYTES)?;
+    if !bytes.is_ascii() {
+        return Err("navigation script must contain ASCII text".into());
+    }
+    let script = std::str::from_utf8(&bytes)?;
+    let mut area = WorkArea::new(table);
+    let mut trace = Vec::new();
+    for (index, line) in script.lines().enumerate() {
+        let line = line.trim_ascii();
+        if line.is_empty() || line.starts_with('*') {
+            continue;
+        }
+        let number = index + 1;
+        if trace.len() == MAX_COMMANDS {
+            return Err(format!(
+                "line {number}: navigation script exceeds {MAX_COMMANDS} commands"
+            )
+            .into());
+        }
+        let command = line
+            .parse::<Navigation>()
+            .map_err(|error| format!("line {number}: {error}"))?;
+        area.execute(command)
+            .map_err(|error| format!("line {number}: {error}"))?;
+        let state = match area.position() {
+            Position::Record(_) => "record",
+            Position::Bof(_) => "bof",
+            Position::AfterLast => "eof",
+            Position::Empty => "empty",
+        };
+        trace.push((
+            number,
+            state,
+            area.current().map(|r| (r.number(), r.deleted())),
+        ));
+    }
+    writeln!(out, "line\tstate\trecno\tdeleted")?;
+    for (line, state, record) in trace {
+        if let Some((number, deleted)) = record {
+            writeln!(out, "{line}\t{state}\t{number}\t{deleted}")?;
+        } else {
+            writeln!(out, "{line}\t{state}\t\t")?;
+        }
     }
     Ok(())
 }

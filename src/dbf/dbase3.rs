@@ -200,12 +200,17 @@ impl<'a> Table<'a> {
         self.record_count
     }
 
-    pub fn records(&self) -> impl ExactSizeIterator<Item = Record<'_>> + '_ {
+    pub fn records(&self) -> impl ExactSizeIterator<Item = Record<'_>> + DoubleEndedIterator + '_ {
         self.area.iter().enumerate().map(|(index, bytes)| Record {
             bytes,
             fields: &self.fields,
             number: index + 1,
         })
+    }
+
+    /// Look up a record by one-based physical number, including deleted rows.
+    pub fn record(&self, number: usize) -> Option<Record<'_>> {
+        self.records().nth(number.checked_sub(1)?)
     }
 }
 

@@ -1,3 +1,4 @@
-//! Read-only readers for historical dBASE formats.
+//! Read-only tooling for historical dBASE formats and commands.
 
 pub mod dbf;
+pub mod runtime;
