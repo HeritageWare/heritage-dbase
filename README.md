@@ -1,18 +1,25 @@
 # HeritageWare dBASE
 
-Independent native compatibility profiles for dBASE II and dBASE III.
+Native read-only DBF tooling for an initial DOS dBASE III profile.
 
-dBASE II and dBASE III are distinct profiles. Research dBASE II DOS and CP/M candidates separately. Start implementation with a selected DOS dBASE III release. Track dBASE III Plus separately.
+The first executable reads non-memo, fixed-width DBF tables with file marker `0x03`. It inspects descriptors and lists original field bytes in physical record order. The evidence is specification-derived and synthetic. Testing against an identified original executable remains pending. [Format profile](specs/dbase3-dbf.md)
 
-**Status:** Foundation setup. No implementation or conformance results have been published.
+## Quick start
 
-## First milestone
+Install [rustup](https://rustup.rs/), then run from the repository root. The toolchain is pinned to Rust 1.99.1.
 
-Select a dBASE III reference build, document its table format and deletion flags, then verify a bounded read-only table inspector using synthetic fixtures.
+```sh
+cargo run --locked -- dbf inspect fixtures/demo.dbf
+cargo run --locked -- dbf rows fixtures/demo.dbf
+cargo run --locked -- dbf rows fixtures/demo.dbf --deleted on
+cargo test --locked
+```
 
-See the [Foundation roadmap](https://github.com/heritageware/foundation/blob/main/ROADMAP.md), [compatibility policy](https://github.com/heritageware/foundation/blob/main/COMPATIBILITY.md), and [conformance plan](https://github.com/heritageware/foundation/blob/main/CONFORMANCE.md).
+`inspect` prints tab-separated file and field metadata. `rows` prints tab-separated records with one-based physical record numbers and a deletion flag. `--deleted on` hides marked rows while preserving physical record numbers. The default and `--deleted off` show every physical row. Field values retain padding. Backslashes are written as `\\`, and bytes outside printable ASCII are written as `\xNN`.
 
-This project is independent of the original vendors. Product names identify historical compatibility targets.
+The dBASE III language runtime, DBT memos, indexes, and writes remain pending. dBASE II DOS, dBASE II CP/M, and dBASE III Plus are separate compatibility profiles.
+
+This project is independent of the original vendors. Product names identify historical compatibility targets. See the [Foundation roadmap](https://github.com/heritageware/foundation/blob/main/ROADMAP.md) and the [compatibility policy](https://github.com/heritageware/foundation/blob/main/COMPATIBILITY.md).
 
 ## License
 

@@ -1,5 +1,13 @@
 # Testing
 
-The repository currently contains project documentation. Add commands and native CI results alongside the first Rust workspace. Follow the [Foundation conformance and CI plan](https://github.com/heritageware/foundation/blob/main/CONFORMANCE.md).
+Run from the repository root with the pinned Rust toolchain.
 
-Use synthetic or explicitly redistributable fixtures. Record exact reference versions and distinguish reference-verified, specification-derived, and implementation-only cases. Keep expected results independent of the implementation.
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+```
+
+The tests exercise byte preservation, ordered active and deleted records, malformed table data, and the command-line output. [Fixture provenance](fixtures/README.md)
+
+The CLI output and malformed-input handling have implementation-only evidence. The DOS dBASE III table layout is specification-derived. Verification against vendor software remains pending. Follow the [Foundation conformance and CI plan](https://github.com/heritageware/foundation/blob/main/CONFORMANCE.md) when adding reference runs.

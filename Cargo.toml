@@ -1,0 +1,17 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "heritage-dbase"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99.1"
+license = "Apache-2.0"
+description = "Read-only tooling for historical DOS dBASE table profiles"
+publish = false
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+xbase-core = { git = "https://github.com/HeritageWare/xbase-core.git", rev = "30a3de5a4c33ca25e747fd6502453954f843b859" }
