@@ -10,6 +10,7 @@ pub enum Command {
     Top,
     Bottom,
     Go(usize),
+    GoNegative(i64),
     Skip(i32),
     SetDeleted(bool),
 }
@@ -17,14 +18,23 @@ pub enum Command {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     Syntax,
+    VariableNotFound,
     RecordOutOfRange(usize),
+    NegativeRecordOutOfRange(i64),
+    BeginningOfFile,
+    EndOfFile,
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Syntax => f.write_str("unsupported or malformed navigation command"),
-            Self::RecordOutOfRange(number) => write!(f, "physical record {number} is out of range"),
+            Self::VariableNotFound => f.write_str("Variable not found"),
+            Self::RecordOutOfRange(_) | Self::NegativeRecordOutOfRange(_) => {
+                f.write_str("Record is out of range")
+            }
+            Self::BeginningOfFile => f.write_str("Beginning of file encountered"),
+            Self::EndOfFile => f.write_str("End of file encountered"),
         }
     }
 }
@@ -38,11 +48,20 @@ impl FromStr for Command {
         let line = line.to_ascii_uppercase();
         let mut words = line.split_ascii_whitespace();
         let command = match (words.next(), words.next(), words.next()) {
-            (Some("GO"), Some("TOP"), None) => Self::Top,
-            (Some("GO"), Some("BOTTOM"), None) => Self::Bottom,
-            (Some("GO"), Some("TO"), Some("TOP")) => Self::Top,
-            (Some("GO"), Some("TO"), Some("BOTTOM")) => Self::Bottom,
-            (Some("GO"), Some("TO"), Some(number)) | (Some("GO"), Some(number), None) => {
+            (Some("GO" | "GOTO"), Some("TOP"), None) => Self::Top,
+            (Some("GO" | "GOTO"), Some("BOTTOM"), None) => Self::Bottom,
+            (Some("GO"), Some("TO"), Some(_)) if words.next().is_none() => {
+                return Err(Error::VariableNotFound);
+            }
+            (Some("GO" | "GOTO"), Some(number), None) if number.starts_with('-') => {
+                let number = number.parse().map_err(|_| Error::Syntax)?;
+                if number == 0 {
+                    Self::Go(0)
+                } else {
+                    Self::GoNegative(number)
+                }
+            }
+            (Some("GO" | "GOTO"), Some(number), None) => {
                 Self::Go(number.parse().map_err(|_| Error::Syntax)?)
             }
             (Some("SKIP"), None, None) => Self::Skip(1),
@@ -63,10 +82,30 @@ impl FromStr for Command {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Position {
     Record(usize),
-    /// The first visible record remains current after crossing the lower edge.
+    /// A first record remains current at the lower edge.
     Bof(usize),
     AfterLast,
     Empty,
+}
+
+impl Position {
+    fn bof(self) -> bool {
+        matches!(self, Self::Bof(_) | Self::Empty)
+    }
+
+    fn eof(self) -> bool {
+        matches!(self, Self::AfterLast | Self::Empty)
+    }
+}
+
+/// Observable cursor values for the open table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cursor {
+    /// The physical record number or the virtual record number at EOF.
+    pub recno: usize,
+    pub bof: bool,
+    pub eof: bool,
+    pub deleted: bool,
 }
 
 pub struct WorkArea<'table, 'data> {
@@ -97,21 +136,55 @@ impl<'table, 'data> WorkArea<'table, 'data> {
         }
     }
 
+    pub fn cursor(&self) -> Cursor {
+        let current = self.current();
+        Cursor {
+            recno: current
+                .as_ref()
+                .map_or(self.table.record_count() + 1, Record::number),
+            bof: self.position.bof(),
+            eof: self.position.eof(),
+            deleted: current.is_some_and(|record| record.deleted()),
+        }
+    }
+
     pub fn execute(&mut self, command: Command) -> Result<(), Error> {
         match command {
             Command::Top => self.move_to_edge(false),
             Command::Bottom => self.move_to_edge(true),
             Command::Go(number) => {
-                if self.table.record(number).is_none() {
+                let count = self.table.record_count();
+                if number == 0 || number > count {
+                    self.move_outside(number == 0);
                     return Err(Error::RecordOutOfRange(number));
                 }
                 self.position = Position::Record(number);
+            }
+            Command::GoNegative(number) => {
+                self.move_outside(true);
+                return Err(Error::NegativeRecordOutOfRange(number));
+            }
+            Command::Skip(offset) if offset < 0 && self.position.bof() => {
+                return Err(Error::BeginningOfFile);
+            }
+            Command::Skip(offset) if offset > 0 && self.position.eof() => {
+                return Err(Error::EndOfFile);
             }
             Command::Skip(offset) if offset != 0 => self.skip(offset),
             Command::Skip(_) => {}
             Command::SetDeleted(enabled) => self.hide_deleted = enabled,
         }
         Ok(())
+    }
+
+    fn move_outside(&mut self, before_first: bool) {
+        self.position = if self.table.record_count() == 0 {
+            Position::Empty
+        } else if before_first {
+            Position::Bof(1)
+        } else {
+            Position::AfterLast
+        };
     }
 
     fn move_to_edge(&mut self, bottom: bool) {
@@ -124,7 +197,11 @@ impl<'table, 'data> WorkArea<'table, 'data> {
         } else {
             records.next()
         };
-        self.position = record.map_or(Position::Empty, |record| Position::Record(record.number()));
+        self.position = match record {
+            Some(record) => Position::Record(record.number()),
+            None if !bottom && self.table.record_count() != 0 => Position::AfterLast,
+            None => Position::Empty,
+        };
     }
 
     fn skip(&mut self, offset: i32) {

@@ -18,7 +18,7 @@ cargo test --locked
 
 `inspect` prints tab-separated file and field metadata. `rows` prints tab-separated records with one-based physical record numbers and a deletion flag. `--deleted on` hides marked rows while preserving physical record numbers. The default and `--deleted off` show every physical row. Field values retain padding. Backslashes are written as `\\`, and bytes outside printable ASCII are written as `\xNN`.
 
-`navigate` runs a small command script against one open table and prints each resulting record position. Its grammar and evidence are documented in the [navigation profile](specs/dbase3-navigation.md).
+`navigate` runs a small command script against one open table and prints each resulting record position. Add `--cursor` to include the virtual record number at EOF and the BOF, EOF, and deletion flags. Its grammar is documented in the [navigation profile](specs/dbase3-navigation.md).
 
 General dBASE III language execution, DBT memos, indexes, and writes remain pending. dBASE II DOS, dBASE II CP/M, and dBASE III Plus are separate compatibility profiles.
 

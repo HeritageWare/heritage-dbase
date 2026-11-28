@@ -8,15 +8,22 @@ use std::process::ExitCode;
 use heritage_dbase::dbf::dbase3::{MAX_FILE_BYTES, Table};
 use heritage_dbase::runtime::dbase3::{Command as Navigation, Position, WorkArea};
 
-const USAGE: &str = "Usage:\n  heritage-dbase dbf inspect <file.dbf>\n  heritage-dbase dbf rows <file.dbf> [--deleted on|off]\n  heritage-dbase dbf navigate <file.dbf> <commands.prg>\n\nSupported profile: DOS dBASE III, non-memo DBF (0x03).";
+const USAGE: &str = "Usage:\n  heritage-dbase dbf inspect <file.dbf>\n  heritage-dbase dbf rows <file.dbf> [--deleted on|off]\n  heritage-dbase dbf navigate <file.dbf> <commands.prg> [--cursor]\n\nSupported profile: DOS dBASE III, non-memo DBF (0x03).";
 const MAX_SCRIPT_BYTES: usize = 16 * 1024;
 const MAX_COMMANDS: usize = 256;
 
 enum Command<'a> {
     Help,
     Inspect(&'a Path),
-    Rows { path: &'a Path, hide_deleted: bool },
-    Navigate { path: &'a Path, script: &'a Path },
+    Rows {
+        path: &'a Path,
+        hide_deleted: bool,
+    },
+    Navigate {
+        path: &'a Path,
+        script: &'a Path,
+        show_cursor: bool,
+    },
 }
 
 fn parse_args(args: &[OsString]) -> Option<Command<'_>> {
@@ -47,6 +54,16 @@ fn parse_args(args: &[OsString]) -> Option<Command<'_>> {
             Some(Command::Navigate {
                 path: Path::new(path),
                 script: Path::new(script),
+                show_cursor: false,
+            })
+        }
+        [dbf, navigate, path, script, cursor]
+            if dbf == "dbf" && navigate == "navigate" && cursor == "--cursor" =>
+        {
+            Some(Command::Navigate {
+                path: Path::new(path),
+                script: Path::new(script),
+                show_cursor: true,
             })
         }
         _ => None,
@@ -85,7 +102,11 @@ fn run(command: Command<'_>, out: &mut impl Write) -> Result<(), Box<dyn Error>>
     match command {
         Command::Inspect(_) => inspect(&table, out)?,
         Command::Rows { hide_deleted, .. } => rows(&table, hide_deleted, out)?,
-        Command::Navigate { script, .. } => navigate(&table, script, out)?,
+        Command::Navigate {
+            script,
+            show_cursor,
+            ..
+        } => navigate(&table, script, show_cursor, out)?,
         Command::Help => unreachable!(),
     }
     Ok(())
@@ -112,7 +133,12 @@ fn read_input(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn navigate(table: &Table<'_>, path: &Path, out: &mut impl Write) -> Result<(), Box<dyn Error>> {
+fn navigate(
+    table: &Table<'_>,
+    path: &Path,
+    show_cursor: bool,
+    out: &mut impl Write,
+) -> Result<(), Box<dyn Error>> {
     let bytes = read_input(path, MAX_SCRIPT_BYTES)?;
     if !bytes.is_ascii() {
         return Err("navigation script must contain ASCII text".into());
@@ -143,16 +169,22 @@ fn navigate(table: &Table<'_>, path: &Path, out: &mut impl Write) -> Result<(), 
             Position::AfterLast => "eof",
             Position::Empty => "empty",
         };
-        trace.push((
-            number,
-            state,
-            area.current().map(|r| (r.number(), r.deleted())),
-        ));
+        trace.push((number, state, area.cursor()));
     }
-    writeln!(out, "line\tstate\trecno\tdeleted")?;
-    for (line, state, record) in trace {
-        if let Some((number, deleted)) = record {
-            writeln!(out, "{line}\t{state}\t{number}\t{deleted}")?;
+    if show_cursor {
+        writeln!(out, "line\trecno\tbof\teof\tdeleted")?;
+    } else {
+        writeln!(out, "line\tstate\trecno\tdeleted")?;
+    }
+    for (line, state, cursor) in trace {
+        if show_cursor {
+            writeln!(
+                out,
+                "{line}\t{}\t{}\t{}\t{}",
+                cursor.recno, cursor.bof, cursor.eof, cursor.deleted
+            )?;
+        } else if !cursor.eof {
+            writeln!(out, "{line}\t{state}\t{}\t{}", cursor.recno, cursor.deleted)?;
         } else {
             writeln!(out, "{line}\t{state}\t\t")?;
         }
