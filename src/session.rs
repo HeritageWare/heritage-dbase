@@ -5,6 +5,7 @@ mod command;
 mod data;
 mod expression;
 mod files;
+mod form;
 mod fullscreen;
 mod functions;
 mod index;
@@ -16,9 +17,9 @@ mod report;
 mod screen;
 mod transfer;
 mod update;
+mod variables;
 mod write;
 
-use std::collections::HashMap;
 use std::fmt::Write;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -35,9 +36,9 @@ use command::{Command, Scope};
 use data::scope_bounds;
 use expression::{Context, Expression, Value, decode_field, display_field, field_value};
 use fullscreen::{Action, FullScreen, RecordMode};
-use program::Operation;
 use relation::Relation;
 use screen::{Editor, Screen};
+use variables::Variables;
 use write::ActiveIndex;
 
 const NO_TABLE: &str = "No database in use";
@@ -52,7 +53,8 @@ const HELP: &[&str] = &[
     "REPLACE field WITH expr [FOR expr]",
     "UPDATE ON key FROM alias REPLACE field WITH expr [, ...]",
     "INDEX ON expr TO file   USE table INDEX file   SET INDEX TO [file]",
-    "SEEK expr   FIND literal   ? FOUND()   MODIFY COMMAND file   DO file",
+    "SEEK expr   FIND literal   ? FOUND()   MODIFY COMMAND file",
+    "DO file [WITH exprs]   SET PROCEDURE TO [file]   @ row,col SAY | GET   READ",
     "SET FILTER TO [expr]   SUM [exprs] [TO vars]   AVERAGE [exprs] [TO vars]",
     "COPY TO file   APPEND FROM file   SORT TO file ON field   ZAP",
     "COPY STRUCTURE TO file [FIELDS field, ...]",
@@ -104,13 +106,16 @@ pub struct Session {
     profile: Profile,
     areas: [AreaState; WORK_AREA_COUNT],
     selected: usize,
-    variables: HashMap<String, Arc<Value>>,
+    variables: Variables,
     pending_input: Option<input::Pending>,
+    gets: Vec<form::Get>,
+    pending_read: Option<form::Read>,
     assist: Option<Assist>,
     fullscreen: Option<FullScreen>,
     print_output: Option<report::Output>,
     label_sample: Option<label::Sample>,
-    programs: Vec<program::Program>,
+    programs: Vec<program::Frame>,
+    procedure_file: Option<Arc<program::Program>>,
     program_steps: usize,
     hide_deleted: bool,
     heading: bool,
@@ -141,13 +146,16 @@ impl Session {
             profile,
             areas: Default::default(),
             selected: 0,
-            variables: HashMap::new(),
+            variables: Variables::default(),
             pending_input: None,
+            gets: Vec::new(),
+            pending_read: None,
             assist: None,
             fullscreen: None,
             print_output: None,
             label_sample: None,
             programs: Vec::new(),
+            procedure_file: None,
             program_steps: 0,
             hide_deleted: false,
             heading: true,
@@ -195,6 +203,8 @@ impl Session {
             self.finish();
         } else if let Some(pending) = self.pending_input.take() {
             self.input_key(pending, key);
+        } else if let Some(read) = self.pending_read.take() {
+            self.read_key(read, key);
         } else if let Some(mut screen) = self.fullscreen.take() {
             match screen.key(key, self.area().ok()) {
                 Action::Stay => self.fullscreen = Some(screen),
@@ -247,6 +257,8 @@ impl Session {
         self.print_output = None;
         self.label_sample = None;
         self.pending_input = None;
+        self.pending_read = None;
+        self.abort_programs();
         self.finished = true;
         self.screen.buffer.set_cursor_visible(false);
     }
@@ -267,6 +279,8 @@ impl Session {
         if !self.finished {
             if let Some(pending) = &self.pending_input {
                 self.screen.input(&pending.editor);
+            } else if let Some(read) = &self.pending_read {
+                read.draw(&mut self.screen);
             } else {
                 self.screen.prompt(&self.editor);
             }
@@ -358,8 +372,7 @@ impl Session {
             Command::Store(source, names) => {
                 let value = Arc::new(self.evaluate(source)?);
                 for name in names {
-                    self.variables
-                        .insert(name.to_ascii_uppercase(), Arc::clone(&value));
+                    self.variables.store(name, Arc::clone(&value));
                 }
             }
             Command::Input(kind, prompt, name) => self.start_input(kind, prompt, name)?,
@@ -369,7 +382,15 @@ impl Session {
             Command::Seek(value) => self.seek(value)?,
             Command::Find(value) => self.find_literal(value)?,
             Command::Modify(name) => self.modify(name)?,
-            Command::Do(name) => self.open_program(name)?,
+            Command::Do(name, sources) => self.open_program(name, &sources)?,
+            Command::SetProcedure(name) => self.set_procedure(name)?,
+            Command::Parameters(names) => self.parameters(names)?,
+            Command::Return { master } => self.return_from_program(master)?,
+            Command::Private(list) => self.variables.private(list),
+            Command::Public(names) => self.variables.public(names),
+            Command::Release(list) => self.variables.release(list),
+            Command::At(positioned) => self.positioned(positioned)?,
+            Command::Read => self.start_read(),
             Command::Navigate(Navigation::SetDeleted(enabled)) => {
                 for table in self
                     .areas
@@ -425,7 +446,10 @@ impl Session {
             Command::Count(filter) => self.count(filter)?,
             Command::Print(source) => self.print(source)?,
             Command::Dir => self.dir()?,
-            Command::Clear => self.screen.clear(),
+            Command::Clear => {
+                self.gets.clear();
+                self.screen.clear();
+            }
             Command::Help => {
                 let help = match self.profile {
                     Profile::Dbase2 => DBASE2_HELP,
@@ -523,76 +547,6 @@ impl Session {
         let state = &mut self.areas[self.selected];
         state.locate = None;
         state.found = false;
-    }
-
-    fn open_program(&mut self, name: &str) -> Result<(), String> {
-        if self.programs.len() >= program::MAX_DEPTH {
-            return Err("PRG nesting limit exceeded".into());
-        }
-        let path = files::named_path(&self.directory, name, "prg")
-            .and_then(|path| files::resolve(&path))
-            .map_err(|error| format!("Cannot DO {name}: {error}"))?;
-        let bytes = read_input(&path, fullscreen::MAX_PROGRAM_BYTES)
-            .map_err(|error| format!("Cannot DO {name}: {error}"))?;
-        let program = program::Program::compile(path, &fullscreen::program_text(&bytes))?;
-        if self.programs.is_empty() {
-            self.program_steps = 0;
-        }
-        self.programs.push(program);
-        Ok(())
-    }
-
-    fn run_programs(&mut self) {
-        while !self.finished
-            && self.fullscreen.is_none()
-            && self.pending_input.is_none()
-            && self.print_output.is_none()
-            && self.label_sample.is_none()
-            && self.assist.is_none()
-        {
-            let Some(frame) = self.programs.last_mut() else {
-                break;
-            };
-            let Some((line, operation)) = frame.step() else {
-                self.programs.pop();
-                continue;
-            };
-            let depth = self.programs.len();
-            self.program_steps += 1;
-            let result = if self.program_steps > program::MAX_STEPS {
-                Err("PRG instruction limit exceeded".into())
-            } else {
-                self.execute_operation(operation)
-            };
-            if let Some(pending) = &mut self.pending_input {
-                pending.program_line = Some(line);
-            }
-            if let Err(error) = result {
-                let path = &self.programs[depth - 1].path;
-                let file = file_name(path);
-                self.screen.line(&format!("{file}:{line}: {error}"));
-                self.programs.clear();
-            }
-        }
-    }
-
-    fn execute_operation(&mut self, op: Operation) -> Result<(), String> {
-        match op {
-            Operation::Command(command) => self.dispatch(&command),
-            Operation::Test {
-                expression,
-                otherwise,
-            } => {
-                if !self.evaluate(&expression)?.logical()? {
-                    self.programs.last_mut().expect("active PRG").next = otherwise;
-                }
-                Ok(())
-            }
-            Operation::Jump(target) => {
-                self.programs.last_mut().expect("active PRG").next = target;
-                Ok(())
-            }
-        }
     }
 
     fn list(
@@ -868,7 +822,7 @@ struct WorkAreas<'a> {
     areas: &'a [AreaState; WORK_AREA_COUNT],
     selected: usize,
     positions: [Option<Position>; WORK_AREA_COUNT],
-    variables: &'a HashMap<String, Arc<Value>>,
+    variables: &'a Variables,
     directory: &'a Path,
     exact: bool,
 }
@@ -877,7 +831,7 @@ impl<'a> WorkAreas<'a> {
     fn new(
         areas: &'a [AreaState; WORK_AREA_COUNT],
         selected: usize,
-        variables: &'a HashMap<String, Arc<Value>>,
+        variables: &'a Variables,
         directory: &'a Path,
         exact: bool,
     ) -> Self {

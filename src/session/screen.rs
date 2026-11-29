@@ -8,6 +8,7 @@ use heritage_dos_console::{
 
 const TEXT: Attr = Attr::new(Color::LightGray, Color::Black);
 const STATUS: Attr = Attr::new(Color::Black, Color::LightGray);
+const ACTIVE_GET: Attr = Attr::new(Color::Black, Color::LightGray);
 const PROMPT: &str = ". ";
 const MAX_INPUT_CHARS: usize = 1024;
 const HISTORY_SIZE: usize = 64;
@@ -16,6 +17,7 @@ pub(super) struct Screen {
     pub buffer: ScreenBuffer,
     row: usize,
     status: bool,
+    positioned_bottom: bool,
 }
 
 impl Screen {
@@ -24,6 +26,7 @@ impl Screen {
             buffer: ScreenBuffer::new(CodePage::Cp437),
             row: 0,
             status: false,
+            positioned_bottom: false,
         }
     }
 
@@ -43,6 +46,7 @@ impl Screen {
         self.buffer
             .clear_region(ROWS - 1, 0, ROWS - 1, COLS - 1, TEXT);
         self.status = enabled;
+        self.positioned_bottom = false;
     }
 
     pub fn write_status(&mut self, text: &str) {
@@ -54,9 +58,11 @@ impl Screen {
     pub fn clear(&mut self) {
         self.buffer.clear(TEXT);
         self.row = 0;
+        self.positioned_bottom = false;
     }
 
     pub fn line(&mut self, text: &str) {
+        self.prepare_line();
         for text in text.split('\n') {
             let text = text.strip_suffix('\r').unwrap_or(text);
             let mut bytes = encode_lossy(self.buffer.code_page(), text);
@@ -82,11 +88,41 @@ impl Screen {
     }
 
     pub fn prompt(&mut self, editor: &Editor) {
+        self.prepare_line();
         editor.draw(&mut self.buffer, self.row, PROMPT, TEXT);
     }
 
     pub fn input(&mut self, editor: &Editor) {
+        self.prepare_line();
         editor.draw(&mut self.buffer, self.row, "", TEXT);
+    }
+
+    pub fn position(&mut self, row: usize) {
+        let bottom = self.bottom();
+        self.row = self.row.max((row + 1).min(bottom));
+        self.positioned_bottom |= row == bottom;
+    }
+
+    pub fn bottom(&self) -> usize {
+        ROWS - 1 - usize::from(self.status)
+    }
+
+    pub fn form_text(&mut self, row: usize, column: usize, text: &str, active: bool) {
+        let attr = if active { ACTIVE_GET } else { TEXT };
+        self.buffer.write_str(row, column, text, attr);
+    }
+
+    pub fn form_message(&mut self, message: &str) {
+        if !self.positioned_bottom {
+            self.clear_line();
+            self.buffer.write_str(self.row, 0, message, TEXT);
+        }
+    }
+
+    fn prepare_line(&mut self) {
+        if std::mem::take(&mut self.positioned_bottom) {
+            self.advance();
+        }
     }
 
     fn clear_line(&mut self) {
@@ -95,7 +131,7 @@ impl Screen {
     }
 
     fn advance(&mut self) {
-        let bottom = ROWS - 1 - usize::from(self.status);
+        let bottom = self.bottom();
         if self.row == bottom {
             self.buffer
                 .scroll_region_up(0, 0, bottom, COLS - 1, 1, TEXT);

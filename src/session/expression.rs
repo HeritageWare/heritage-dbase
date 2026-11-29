@@ -174,7 +174,6 @@ impl Expression {
             Self::Variable(name) => context
                 .work
                 .and_then(|work| work.variables.get(name))
-                .map(|value| value.as_ref().clone())
                 .ok_or("Variable not found")?,
             Self::Function(function, arguments) => function.evaluate(arguments, context)?,
             Self::Not(operand) => Value::Logical(!operand.evaluate(context)?.logical()?),

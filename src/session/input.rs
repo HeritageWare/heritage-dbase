@@ -1,7 +1,5 @@
 //! Interactive input using the same key events as the dot prompt and PRGs.
 
-use std::sync::Arc;
-
 use heritage_dos_console::{KeyCode, KeyEvent};
 
 use super::Session;
@@ -75,7 +73,7 @@ impl Session {
         match result {
             Ok(value) => {
                 if let Some(name) = pending.variable {
-                    self.variables.insert(name, Arc::new(value));
+                    self.variables.store_input(&name, value);
                 }
             }
             Err(error) => self.input_error(error, pending.program_line),
@@ -84,13 +82,7 @@ impl Session {
 
     fn input_error(&mut self, error: &str, program_line: Option<usize>) {
         if let Some(line) = program_line {
-            let program = self
-                .programs
-                .last()
-                .expect("pending input has an active program");
-            let file = super::file_name(&program.path);
-            self.screen.line(&format!("{file}:{line}: {error}"));
-            self.programs.clear();
+            self.program_error(line, error);
         } else {
             self.screen.line(error);
         }

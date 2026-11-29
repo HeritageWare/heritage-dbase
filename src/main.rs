@@ -38,6 +38,8 @@ struct SessionOptions<'a> {
     profile: Option<Profile>,
     directory: Option<&'a Path>,
     keys: Option<&'a Path>,
+    program: Option<&'a str>,
+    with: Option<&'a str>,
 }
 
 fn parse_args(args: &[OsString]) -> Option<Command<'_>> {
@@ -97,16 +99,30 @@ fn parse_args(args: &[OsString]) -> Option<Command<'_>> {
             })
         }
         [] => Some(Command::Session(SessionOptions::default())),
-        [run, options @ ..] if run == "run" => parse_session_options(options),
+        [run, options @ ..] if run == "run" => {
+            if let Some((program, options)) = options.split_first()
+                && !program.to_str()?.starts_with('-')
+            {
+                parse_session_options(options, Some(program.to_str()?))
+            } else {
+                parse_session_options(options, None)
+            }
+        }
         [option, ..] if option == "--profile" || option == "--headless-keys" => {
-            parse_session_options(args)
+            parse_session_options(args, None)
         }
         _ => None,
     }
 }
 
-fn parse_session_options(args: &[OsString]) -> Option<Command<'_>> {
-    let mut options = SessionOptions::default();
+fn parse_session_options<'a>(
+    args: &'a [OsString],
+    program: Option<&'a str>,
+) -> Option<Command<'a>> {
+    let mut options = SessionOptions {
+        program,
+        ..SessionOptions::default()
+    };
     let mut args = args.iter();
     while let Some(flag) = args.next() {
         let value = args.next()?;
@@ -116,6 +132,9 @@ fn parse_session_options(args: &[OsString]) -> Option<Command<'_>> {
             }
             "--dir" if options.directory.is_none() => options.directory = Some(Path::new(value)),
             "--headless-keys" if options.keys.is_none() => options.keys = Some(Path::new(value)),
+            "--with" if options.with.is_none() && options.program.is_some() => {
+                options.with = Some(value.to_str()?);
+            }
             _ => return None,
         }
     }
@@ -164,6 +183,9 @@ fn run_session(options: SessionOptions<'_>) -> Result<(), Box<dyn Error>> {
     if let Some(path) = options.keys {
         let script = read_input(path, MAX_SCRIPT_BYTES)?;
         let keys = parse_scripted_keys(str::from_utf8(&script)?)?;
+        if let Some(program) = options.program {
+            session.start_program(program, options.with)?;
+        }
         session.run(&mut HeadlessBackend::with_keys(keys))?;
         writeln!(
             io::stdout().lock(),
@@ -172,6 +194,9 @@ fn run_session(options: SessionOptions<'_>) -> Result<(), Box<dyn Error>> {
         )?;
     } else {
         let mut backend = CrosstermBackend::enter()?;
+        if let Some(program) = options.program {
+            session.start_program(program, options.with)?;
+        }
         session.run(&mut backend)?;
     }
     Ok(())

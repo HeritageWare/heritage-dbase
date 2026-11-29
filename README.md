@@ -56,7 +56,7 @@ Use Left, Right, Home, End, Backspace, and Delete to edit and Up or Down to reca
 | `REPORT FORM name [HEADING text] [FOR expr] [PLAIN] [NOEJECT] [TO FILE file]` | Runs a saved report in the active work area with optional row filtering, heading override and text export. |
 | `CREATE LABEL name`, `MODIFY LABEL name` | Opens the 80×25 label editor. Tab selects dimensions, remarks and line expressions. Ctrl+W saves the `.lbl` and Esc cancels. |
 | `LABEL FORM name [scope] [FOR expr] [WHILE expr] [SAMPLE] [TO FILE file]` | Renders mailing labels to the screen or exports CP437 text with DOS line endings. |
-| `MODIFY COMMAND file[.prg]`, `DO file[.prg]` | Edits and runs a PRG. Use arrows, Enter and Backspace to edit, Ctrl+W to save as CP437 with DOS line endings, or Esc to cancel. |
+| `MODIFY COMMAND file[.prg]`, `DO file[.prg] [WITH expressions]` | Edits and runs a PRG. Use arrows, Enter and Backspace to edit, Ctrl+W to save as CP437 with DOS line endings, or Esc to cancel. |
 | `ASSIST` or F2 | Opens the dBASE III pull-down menu. Esc returns to the dot prompt. |
 | `DIR`, `CLEAR`, `HELP`, `QUIT` | Lists local DBF sizes and record counts, clears the screen, shows command help, or exits. |
 
@@ -208,7 +208,7 @@ Character positions start at 1. `ASC` and `CHR` use CP437. `TRANSFORM` formats c
 | `COPY TO file [FIELDS names] [scope] [FOR condition] [TYPE ...]` | Writes a new DBF or text file. A DBF copy preserves deletion marks and copies selected memo fields into a new DBT. |
 | `APPEND FROM file [FOR condition] [TYPE ...]` | Imports matching DBF fields by name or text fields in table order. `FOR` evaluates the incoming values in the destination schema. |
 | `SORT TO file ON field [/A\|/D] [FOR condition]`, `ZAP` | Writes a new DBF sorted on one field, or removes every record from the active table and resets its DBT and active NDX. |
-| `STORE expression TO variables`, `FIND literal` | Assigns one value to one or more comma-separated session variables, or searches the active index with a literal. Use `M->name` when a field has the same name as a variable. |
+| `STORE expression TO variables`, `FIND literal` | Assigns one value to one or more comma-separated memory variables, or searches the active index with a literal. Use `M->name` when a field has the same name as a variable. |
 | `WAIT [prompt] [TO variable]`, `ACCEPT [prompt] TO variable`, `INPUT [prompt] TO variable` | Reads one key, a line of literal text, or an expression. Headless key scripts supply the same input as the terminal, including when a PRG pauses for input. |
 
 Transfer commands default to DBF. `TYPE SDF` uses fixed-width fields. `TYPE DELIMITED` uses comma separators and double-quoted character fields. `WITH 'x'` selects a different quote character and `WITH BLANK` selects an unquoted space separator. Text transfers use CP437 and DOS line endings and omit memo fields. Text paths without an extension default to `.txt`.
@@ -222,6 +222,31 @@ Set the width, height, left margin, vertical line gap, horizontal space gap and 
 `COPY STRUCTURE TO file [FIELDS names]` creates an empty DBF and an empty DBT if the selected schema includes memo fields. `UPDATE ON` matches same-named keys of the same type in both tables. Character keys compare their complete values after trimming trailing spaces. If multiple visible source rows match, the first in source order supplies the replacement values. Replacement expressions see the target row before the update and can reference the matching source row by alias.
 
 The label codec follows the published 1,034-byte `.LBL` layout with CP437 text slots and little-endian dimensions. Stage 5H command behavior and screen fidelity for DOS dBASE III 1.00 have synthetic test coverage. Original DOS execution and label round-trips remain unverified. [Published LBL layout](https://www.clicketyclick.dk/databases/xbase/format/lbl.html) · [Stage 5H tests](TESTING.md#stage-5h)
+
+### dBASE III command files and forms
+
+Save this as `greet.prg` in the session directory.
+
+```text
+PARAMETERS heading
+CLEAR
+STORE SPACE(12) TO person
+@ 2,4 SAY heading
+@ 4,4 SAY 'Name: ' GET person PICTURE '@!'
+READ
+? 'Hello, ' + TRIM(person)
+RETURN
+```
+
+Enter `DO GREET WITH 'Welcome'` at the dot prompt or open the session with `cargo run --locked -- run greet.prg --with "'Welcome'"`. Use `--dir` to select the session directory and `--headless-keys` to replay form input. PRG paths are case-insensitive and resolve inside the session directory.
+
+PRGs support nested `IF` / `ELSE` / `ENDIF`, `DO WHILE` / `ENDDO` with `LOOP` and `EXIT`, and `DO CASE` / `CASE` / `OTHERWISE` / `ENDCASE`. A named `DO` looks for a `PROCEDURE` in the current PRG, then in the library loaded by `SET PROCEDURE TO file`, then for a standalone PRG. `SET PROCEDURE TO` clears the library. `PARAMETERS` binds bare memory variables by reference and other expressions by value. `RETURN` resumes the caller and `RETURN TO MASTER` resumes the initial PRG after its active call.
+
+New variables created with `STORE` inside a PRG belong to its invocation. `PRIVATE` hides inherited names, and `PUBLIC` creates session-wide names initialized to `.F.`. Use `PRIVATE ALL LIKE pattern` or `PRIVATE ALL EXCEPT pattern` with `*` and `?`. `RELEASE` removes named variables, and `RELEASE ALL` clears private variables at the current level. `WAIT`, `ACCEPT`, and `INPUT` still create session variables when the destination is undefined.
+
+`@ row, column SAY` uses zero-based positions on the 80×25 console. `GET` queues an existing memory variable or a non-memo field in the current record. Pictures support character masks and uppercase conversion, numeric digit and decimal masks, logical choices, and month/day/year dates. During `READ`, use Enter or Tab to move forward, Up or Shift+Tab to move back, and arrows, Home, End, Backspace, and Delete to edit. Enter on the last field or Ctrl+W saves the edits and resumes the PRG. Esc discards the pending edits and resumes the PRG.
+
+Stage 7E has `implemented-unverified` evidence for this dBASE III Plus-style workflow in the `dbase3` session. [dBASE III Plus Advanced, lesson 13](https://archive.org/details/micro_IA41153304_0046) · [Stage 7E tests](TESTING.md#stage-7e)
 
 ### dBASE III ASSIST
 
@@ -253,7 +278,7 @@ The dBASE II header uses marker `0x02`, a 16-bit little-endian record count, upd
 
 The DOS dBASE II profile uses a single work area with `C`, `N` and `L` fields. NDX, DBT, the command-file editor and ASSIST are available in the dBASE III profile. The dBASE III profile supports one active non-unique NDX per work area with character or numeric keys. DBF, DBT and active NDX writes stage and sync each file before replacing it. When a replacement fails, the session attempts to restore already replaced sidecars. A process or system interruption between file replacements can leave the files out of sync. [Published NDX layout](https://www.clicketyclick.dk/databases/xbase/format/ndx.html)
 
-PRGs use the dot-prompt command set with nested `IF` / `ELSE` / `ENDIF` and `DO WHILE` / `ENDDO`. Execution stops at the first error and reports the file and line. Limits are 1 MiB per PRG, 16 nested programs and 100,000 instructions per invocation.
+PRG execution stops at the first error and reports the file and line. Limits are 1 MiB per PRG, 16 active calls, 256 nested control blocks, 100,000 instructions per invocation and 128 queued `GET` fields.
 
 Each dBASE III work area can link to one child and relations can form acyclic chains. The report editor and `.frm` format provide `implemented-unverified` coverage for the DOS dBASE III 1.00 workflow. The reader accepts CP437 definitions with the `HERITAGE REPORT 1` signature. Original DOS `.frm` interoperability and editor fidelity remain unverified. Reports fit 80 columns with up to 27 columns, a 16 KiB definition, and 64 MiB output. The numeric flags produce grand totals. Grouped subtotals and printer routing remain outside this implementation. [Stage 3E tests](TESTING.md#stage-3e)
 

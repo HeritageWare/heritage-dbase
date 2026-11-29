@@ -93,3 +93,13 @@ cargo test --locked --test stage5h
 ```
 
 The binary codec tests use independently authored `.LBL` bytes based on the published layout. The headless DOS dBASE III 1.00 tests exercise label editing and cancellation, CP437 multi-column output and sample repetition, scoped scans, empty DBF and DBT schema copies, atomic batch updates, session settings, and seeking through an active NDX after `PACK` and reopening. All test inputs are generated in the suite. This provides specification-derived layout evidence and implementation-only workflow evidence. [Published LBL layout](https://www.clicketyclick.dk/databases/xbase/format/lbl.html)
+
+## Stage 7E
+
+```sh
+cargo test --locked --test stage7e
+```
+
+The headless suite exercises nested branches and loops, bounded calls, procedure lookup, parameter passing, variable scope and cleanup, file and line errors, and workspace path containment. Form tests check exact screen positions and cursor movement, picture input, invalid dates and cancellation, and DBF and NDX persistence after reopening. The CLI test starts a PRG with arguments and supplies `READ` input through a key script. The tests generate PRGs and copy the synthetic DBF fixture.
+
+The suite provides `implemented-unverified` evidence for the dBASE III Plus-style programming workflow in the `dbase3` session. [Command files and forms](README.md#dbase-iii-command-files-and-forms) · [dBASE III Plus Advanced, lesson 13](https://archive.org/details/micro_IA41153304_0046)

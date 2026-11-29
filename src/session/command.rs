@@ -77,7 +77,17 @@ pub(super) enum Command<'a> {
     Seek(&'a str),
     Find(String),
     Modify(&'a str),
-    Do(&'a str),
+    Do(&'a str, Vec<&'a str>),
+    SetProcedure(Option<&'a str>),
+    Parameters(Vec<&'a str>),
+    Return {
+        master: bool,
+    },
+    Private(VariableList<'a>),
+    Public(Vec<&'a str>),
+    Release(VariableList<'a>),
+    At(Positioned<'a>),
+    Read,
     Navigate(Navigation),
     SetStatus(bool),
     SetHeading(bool),
@@ -99,6 +109,20 @@ pub(super) enum Command<'a> {
     Clear,
     Help,
     Quit,
+}
+
+pub(super) enum VariableList<'a> {
+    Names(Vec<&'a str>),
+    All,
+    Like(&'a str),
+    Except(&'a str),
+}
+
+pub(super) struct Positioned<'a> {
+    pub row: &'a str,
+    pub column: &'a str,
+    pub say: Option<&'a str>,
+    pub get: Option<(&'a str, Option<&'a str>)>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -164,6 +188,9 @@ impl<'a> Command<'a> {
         let line = line.trim();
         if let Some(expression) = line.strip_prefix('?') {
             return Ok(Self::Print(expression));
+        }
+        if let Some(operands) = line.strip_prefix('@') {
+            return Ok(Self::At(positioned(operands.trim_start())?));
         }
 
         let (command, rest) = word(line);
@@ -266,7 +293,31 @@ impl<'a> Command<'a> {
                 }
                 Ok(Self::Modify(required_filename(name)?))
             }
-            "DO" => Ok(Self::Do(required_filename(rest)?)),
+            "DO" => {
+                let (name, tail) = filename_prefix(rest)?;
+                let (keyword, source) = word(tail);
+                let args = if tail.is_empty() {
+                    Vec::new()
+                } else if keyword.eq_ignore_ascii_case("WITH") {
+                    arguments(source)?
+                } else {
+                    return Err(SYNTAX.into());
+                };
+                Ok(Self::Do(name, args))
+            }
+            "PARAMETERS" | "PARA" => Ok(Self::Parameters(identifiers(rest)?)),
+            "RETURN" | "RETU" if rest.is_empty() => Ok(Self::Return { master: false }),
+            "RETURN" | "RETU"
+                if word(rest).0.eq_ignore_ascii_case("TO")
+                    && word(rest).1.eq_ignore_ascii_case("MASTER") =>
+            {
+                Ok(Self::Return { master: true })
+            }
+            "RETURN" | "RETU" => Err(SYNTAX.into()),
+            "PRIVATE" | "PRIV" => Ok(Self::Private(variable_list(rest)?)),
+            "PUBLIC" | "PUBL" => Ok(Self::Public(identifiers(rest)?)),
+            "RELEASE" | "RELE" => Ok(Self::Release(variable_list(rest)?)),
+            "READ" => no_operands(rest, Self::Read),
             "GO" | "GOTO" if rest.eq_ignore_ascii_case("BOTT") => navigation("GO BOTTOM"),
             "GO" | "GOTO" | "SKIP" => navigation(line),
             "SET" => setting(rest),
@@ -313,7 +364,15 @@ impl<'a> Command<'a> {
                 | Self::Report(_)
                 | Self::EditLabel { .. }
                 | Self::Label(_)
-                | Self::Do(_)
+                | Self::Do(..)
+                | Self::SetProcedure(_)
+                | Self::Parameters(_)
+                | Self::Return { .. }
+                | Self::Private(_)
+                | Self::Public(_)
+                | Self::Release(_)
+                | Self::At(_)
+                | Self::Read
         )
     }
 }
@@ -515,7 +574,7 @@ fn setting(input: &str) -> Result<Command<'_>, String> {
     let setting = setting.to_ascii_uppercase();
     if matches!(
         setting.as_str(),
-        "INDEX" | "INDE" | "RELATION" | "RELA" | "FILTER" | "FILT"
+        "INDEX" | "INDE" | "RELATION" | "RELA" | "FILTER" | "FILT" | "PROCEDURE" | "PROC"
     ) {
         let (keyword, source) = word(value);
         if !keyword.eq_ignore_ascii_case("TO") {
@@ -523,6 +582,9 @@ fn setting(input: &str) -> Result<Command<'_>, String> {
         }
         if matches!(setting.as_str(), "INDEX" | "INDE") {
             return Ok(Command::SetIndex(filename(source)?));
+        }
+        if matches!(setting.as_str(), "PROCEDURE" | "PROC") {
+            return Ok(Command::SetProcedure(filename(source)?));
         }
         if matches!(setting.as_str(), "FILTER" | "FILT") {
             return Ok(Command::SetFilter((!source.is_empty()).then_some(source)));
@@ -561,12 +623,86 @@ fn identifiers(input: &str) -> Result<Vec<&str>, &'static str> {
         .collect()
 }
 
-fn identifier(name: &str) -> bool {
+pub(super) fn identifier(name: &str) -> bool {
     let mut bytes = name.bytes();
     bytes
         .next()
         .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == b'_')
         && bytes.all(|ch| ch.is_ascii_alphanumeric() || ch == b'_')
+}
+
+fn variable_list(source: &str) -> Result<VariableList<'_>, &'static str> {
+    let (keyword, tail) = word(source);
+    if !keyword.eq_ignore_ascii_case("ALL") {
+        return Ok(VariableList::Names(identifiers(source)?));
+    }
+    let (selection, pattern) = word(tail);
+    Ok(match selection.to_ascii_uppercase().as_str() {
+        "" => VariableList::All,
+        "LIKE" => VariableList::Like(required_filename(pattern)?),
+        "EXCEPT" => VariableList::Except(required_filename(pattern)?),
+        _ => return Err(SYNTAX),
+    })
+}
+
+pub(super) fn arguments(mut source: &str) -> Result<Vec<&str>, &'static str> {
+    let mut expressions = Vec::new();
+    loop {
+        let (expression, tail) = Expression::comma_prefix(source)?;
+        expressions.push(expression);
+        match tail {
+            Some(tail) => source = tail,
+            None => return Ok(expressions),
+        }
+    }
+}
+
+fn positioned(source: &str) -> Result<Positioned<'_>, &'static str> {
+    let (row, tail) = Expression::comma_prefix(source)?;
+    let (column, clauses) = split_keywords(tail.ok_or(SYNTAX)?, &["SAY", "GET"], |expr| {
+        Expression::validate_syntax(expr).is_ok()
+    })
+    .ok_or(SYNTAX)?;
+    let (keyword, operand) = word(clauses);
+    let (say, get) = if keyword.eq_ignore_ascii_case("SAY") {
+        let (say, get) = split_keywords(operand, &["GET"], |expr| {
+            Expression::validate_syntax(expr).is_ok()
+        })
+        .map_or((operand, None), |(say, get)| (say, Some(word(get).1)));
+        Expression::validate_syntax(say)?;
+        (Some(say), get)
+    } else {
+        (None, Some(operand))
+    };
+    let get = get
+        .map(|source| {
+            let (target, tail) = word(source);
+            let valid = target.split_once("->").map_or_else(
+                || identifier(target),
+                |(alias, name)| identifier(alias) && identifier(name),
+            );
+            if !valid {
+                return Err(SYNTAX);
+            }
+            let picture = if tail.is_empty() {
+                None
+            } else {
+                let (keyword, picture) = word(tail);
+                if !matches!(keyword.to_ascii_uppercase().as_str(), "PICTURE" | "PICT") {
+                    return Err(SYNTAX);
+                }
+                Expression::validate_syntax(picture)?;
+                Some(picture)
+            };
+            Ok((target, picture))
+        })
+        .transpose()?;
+    Ok(Positioned {
+        row,
+        column,
+        say,
+        get,
+    })
 }
 
 const SCOPES: &[&str] = &["ALL", "REST", "NEXT", "RECORD", "RECO"];

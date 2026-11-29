@@ -1,7 +1,5 @@
 //! Record scopes, persistent filters and aggregate commands.
 
-use std::sync::Arc;
-
 use crate::dbf::dbase3::{FieldType, Record};
 use crate::runtime::dbase3::{Command as Navigation, Error as NavigationError, Position, WorkArea};
 
@@ -132,8 +130,7 @@ impl Session {
         self.sync_relation()?;
         if let Some(names) = request.variables {
             for (name, value) in names.into_iter().zip(sums) {
-                self.variables
-                    .insert(name.to_ascii_uppercase(), Arc::new(Value::Number(value)));
+                self.variables.store(name, Value::Number(value));
             }
         }
         if let Some(output) = output {

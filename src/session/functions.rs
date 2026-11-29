@@ -37,7 +37,7 @@ impl Date {
         )
     }
 
-    fn from_american(source: &str) -> Self {
+    pub(super) fn from_american(source: &str) -> Self {
         let mut parts = source.trim().split('/');
         let (Some(month), Some(day), Some(year), None) =
             (parts.next(), parts.next(), parts.next(), parts.next())
@@ -544,7 +544,7 @@ fn format_str(number: f64, width: usize, decimals: usize) -> Result<String, &'st
     }
 }
 
-fn transform(value: Value, picture: &str) -> Result<String, &'static str> {
+pub(super) fn transform(value: Value, picture: &str) -> Result<String, &'static str> {
     let (flags, mask) = if let Some(specification) = picture.strip_prefix('@') {
         let (flags, mask) = super::command::word(specification);
         (flags.to_ascii_uppercase(), mask)
