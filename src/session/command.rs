@@ -25,7 +25,12 @@ pub(super) enum Command<'a> {
         blank: bool,
     },
     Edit(Option<usize>),
-    Browse,
+    EditScope(Scope),
+    Change {
+        fields: Option<Vec<&'a str>>,
+        scan: Scan<'a>,
+    },
+    Browse(Browse<'a>),
     Mark {
         deleted: bool,
         scope: Scope,
@@ -156,6 +161,13 @@ pub(super) struct Scan<'a> {
     pub while_true: Option<&'a str>,
 }
 
+#[derive(Debug, Default)]
+pub(super) struct Browse<'a> {
+    pub fields: Option<Vec<&'a str>>,
+    pub noappend: bool,
+    pub nofollow: bool,
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TransferFormat {
     #[default]
@@ -223,12 +235,18 @@ impl<'a> Command<'a> {
                 transfer(word(rest).1, false).map_err(str::to_owned)
             }
             "APPEND" | "APPE" => no_operands(rest, Self::Append { blank: false }),
+            "EDIT" if starts_with_keyword(rest, SCOPES) => {
+                let (keyword, operands) = word(rest);
+                let (scope, tail) = scope(&keyword.to_ascii_uppercase(), operands)?;
+                no_operands(tail, Self::EditScope(scope))
+            }
             "EDIT" => Ok(Self::Edit(if rest.is_empty() {
                 None
             } else {
                 Some(rest.parse().map_err(|_| SYNTAX)?)
             })),
-            "BROWSE" | "BROW" => no_operands(rest, Self::Browse),
+            "CHANGE" | "CHAN" => change(rest).map_err(str::to_owned),
+            "BROWSE" | "BROW" => Ok(Self::Browse(browse(rest)?)),
             "DELETE" | "DELE" => mark(rest, true),
             "RECALL" | "RECA" => mark(rest, false),
             "REPLACE" | "REPL" => replace(rest),
@@ -363,6 +381,14 @@ impl<'a> Command<'a> {
                 | Self::EditReport { .. }
                 | Self::Report(_)
                 | Self::EditLabel { .. }
+                | Self::EditScope(_)
+                | Self::Change { .. }
+                | Self::Browse(Browse {
+                    fields: Some(_),
+                    ..
+                })
+                | Self::Browse(Browse { noappend: true, .. })
+                | Self::Browse(Browse { nofollow: true, .. })
                 | Self::Label(_)
                 | Self::Do(..)
                 | Self::SetProcedure(_)
@@ -747,6 +773,69 @@ fn predicate<'a>(source: &'a str, clauses: &[&str]) -> Result<(&'a str, &'a str)
     Ok((condition, tail))
 }
 
+fn browse(mut tail: &str) -> Result<Browse<'_>, &'static str> {
+    const CLAUSES: &[&str] = &["FIELDS", "NOAPPEND", "NOFOLLOW"];
+    let mut options = Browse::default();
+    while !tail.is_empty() {
+        let (keyword, operand) = word(tail);
+        match keyword.to_ascii_uppercase().as_str() {
+            "FIELDS" if options.fields.is_none() => {
+                let (names, rest) = field_clause(operand, CLAUSES)?;
+                options.fields = Some(names);
+                tail = rest;
+            }
+            "NOAPPEND" if !options.noappend => {
+                options.noappend = true;
+                tail = operand;
+            }
+            "NOFOLLOW" if !options.nofollow => {
+                options.nofollow = true;
+                tail = operand;
+            }
+            _ => return Err(SYNTAX),
+        }
+    }
+    Ok(options)
+}
+
+fn change(mut tail: &str) -> Result<Command<'_>, &'static str> {
+    const CLAUSES: &[&str] = &["FIELDS", "ALL", "REST", "NEXT", "RECORD", "RECO", "FOR"];
+    let mut fields = None;
+    let mut scan = Scan::default();
+    while !tail.is_empty() {
+        let (keyword, operand) = word(tail);
+        let keyword = keyword.to_ascii_uppercase();
+        tail = match keyword.as_str() {
+            "FIELDS" if fields.is_none() => {
+                let (names, rest) = field_clause(operand, CLAUSES)?;
+                fields = Some(names);
+                rest
+            }
+            "FOR" if scan.filter.is_none() => {
+                let (condition, rest) = predicate(operand, CLAUSES)?;
+                scan.filter = Some(condition);
+                rest
+            }
+            _ if scan.scope.is_none() => {
+                let (selection, rest) = scope(&keyword, operand)?;
+                scan.scope = Some(selection);
+                rest
+            }
+            _ => return Err(SYNTAX),
+        };
+    }
+    Ok(Command::Change { fields, scan })
+}
+
+fn field_clause<'a>(
+    source: &'a str,
+    clauses: &[&str],
+) -> Result<(Vec<&'a str>, &'a str), &'static str> {
+    let (names, tail) = split_keywords(source, clauses, |prefix| identifiers(prefix).is_ok())
+        .unwrap_or((source, ""));
+    Ok((identifiers(names)?, tail))
+}
+
 fn aggregate(source: &str, average: bool) -> Result<Aggregate<'_>, &'static str> {
     let (columns, mut tail) = if starts_with_keyword(source, AGGREGATE_CLAUSES) {
         ("", source)
@@ -807,10 +896,8 @@ fn transfer(source: &str, copy: bool) -> Result<Command<'_>, &'static str> {
         let keyword = keyword.to_ascii_uppercase();
         tail = match keyword.as_str() {
             "FIELDS" if copy && fields.is_none() => {
-                let (names, tail) =
-                    split_keywords(value, clauses, |prefix| identifiers(prefix).is_ok())
-                        .unwrap_or((value, ""));
-                fields = Some(identifiers(names)?);
+                let (names, tail) = field_clause(value, clauses)?;
+                fields = Some(names);
                 tail
             }
             "FOR" if scan.filter.is_none() => {
@@ -1146,6 +1233,60 @@ fn filter(input: &str) -> Result<Option<&str>, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browse_grammar_accepts_projection_and_distinct_options() {
+        let command = Command::parse("brow nofollow fields NAME, price noappend").unwrap();
+        assert!(command.requires_dbase3());
+        let Command::Browse(options) = command else {
+            panic!("expected BROWSE")
+        };
+        assert_eq!(options.fields, Some(vec!["NAME", "price"]));
+        assert!(options.noappend && options.nofollow);
+        assert!(!Command::parse("BROWSE").unwrap().requires_dbase3());
+        for invalid in [
+            "BROWSE FIELDS",
+            "BROWSE FIELDS NAME,",
+            "BROWSE NOAPPEND NOAPPEND",
+            "BROWSE NOFOLLOW junk",
+        ] {
+            assert!(Command::parse(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn record_form_grammar_keeps_scope_and_for_predicate() {
+        assert!(matches!(
+            Command::parse("EDIT 12"),
+            Ok(Command::Edit(Some(12)))
+        ));
+        assert!(matches!(
+            Command::parse("EDIT RECORD 12"),
+            Ok(Command::EditScope(Scope::Record(12)))
+        ));
+        assert!(matches!(
+            Command::parse("EDIT REST"),
+            Ok(Command::EditScope(Scope::Rest))
+        ));
+        let Command::Change { fields, scan } =
+            Command::parse("CHAN FIELDS NAME, STAMP NEXT 3 FOR NAME = 'ALL FOR'").unwrap()
+        else {
+            panic!("expected CHANGE")
+        };
+        assert_eq!(fields, Some(vec!["NAME", "STAMP"]));
+        assert!(matches!(scan.scope, Some(Scope::Next(3))));
+        assert_eq!(scan.filter, Some("NAME = 'ALL FOR'"));
+        for invalid in [
+            "EDIT RECORD",
+            "EDIT ALL REST",
+            "CHANGE NEXT -1",
+            "CHANGE FOR",
+            "CHANGE ALL NEXT 1",
+            "CHANGE FOR .T. FOR .F.",
+        ] {
+            assert!(Command::parse(invalid).is_err(), "{invalid}");
+        }
+    }
 
     #[test]
     fn aggregate_grammar_keeps_nested_commas_and_clause_names_in_literals() {

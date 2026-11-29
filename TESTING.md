@@ -103,3 +103,12 @@ cargo test --locked --test stage7e
 The headless suite exercises nested branches and loops, bounded calls, procedure lookup, parameter passing, variable scope and cleanup, file and line errors, and workspace path containment. Form tests check exact screen positions and cursor movement, picture input, invalid dates and cancellation, and DBF and NDX persistence after reopening. The CLI test starts a PRG with arguments and supplies `READ` input through a key script. The tests generate PRGs and copy the synthetic DBF fixture.
 
 The suite provides `implemented-unverified` evidence for the dBASE III Plus-style programming workflow in the `dbase3` session. [Command files and forms](README.md#dbase-iii-command-files-and-forms) · [dBASE III Plus Advanced, lesson 13](https://archive.org/details/micro_IA41153304_0046)
+
+## Stage 8E
+
+```sh
+cargo test --locked --test stage8e
+cargo test --locked --lib session::command::tests
+```
+
+The scripted 80×25 sessions cover indexed `BROWSE` with field projection, filters, deletion visibility, paging, `NOAPPEND`, and `NOFOLLOW`. They verify typed character, numeric, logical and date values, scoped `EDIT` and `CHANGE`, repeated `APPEND`, deletion marks, cancellation, and index lookups after reopening. Invalid field data and a stale active NDX exercise save failures and retry. The tests generate their own tables and provide `implemented-unverified` workflow evidence for the `dbase3` session. [Create, edit and index a table](README.md#create-edit-and-index-a-table)

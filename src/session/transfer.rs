@@ -183,7 +183,10 @@ pub(super) fn field_index(table: &Table<'_>, name: &str) -> Result<usize, &'stat
         .ok_or("Variable not found")
 }
 
-fn field_indexes(table: &Table<'_>, fields: Option<Vec<&str>>) -> Result<Vec<usize>, &'static str> {
+pub(super) fn field_indexes(
+    table: &Table<'_>,
+    fields: Option<Vec<&str>>,
+) -> Result<Vec<usize>, &'static str> {
     if let Some(fields) = fields {
         fields
             .into_iter()

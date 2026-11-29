@@ -43,8 +43,9 @@ Use Left, Right, Home, End, Backspace, and Delete to edit and Up or Down to reca
 | `DISPLAY STRUCTURE`, `LIST STRUCTURE`, `DISPLAY STATUS [area]` | Shows the DBF descriptors or the table, alias, cursor flags and settings for the selected or named work area. |
 | `LOCATE FOR expr`, `CONTINUE`, `COUNT [FOR expr]` | Searches visible records from the top, continues after the current record, or counts visible matches without moving the cursor. |
 | `CREATE table` | Opens the structure editor. Enter a field name, type (`C`, `N`, `L`, `D` or `M`), width and decimal places. An empty field name or Ctrl+W creates and opens the DBF. Esc cancels. |
-| `APPEND [BLANK]`, `EDIT [n]` | Opens a record form to add a row or edit the current or specified physical row. Enter, Tab and Up/Down select fields. PgUp/PgDn in `EDIT` select records. Ctrl+W saves and Esc discards the edits. `APPEND BLANK` writes a record of spaces immediately. |
-| `BROWSE` | Shows a grid in the active order. Move with the arrows and PgUp/PgDn. Type to replace the selected field or use Shift+Left/Right to move within its value. Ctrl+T toggles the deletion mark. Ctrl+W saves and exits, and Esc discards pending edits. |
+| `APPEND [BLANK]` | Opens a blank record form. Enter on the last field saves the row and starts another. Ctrl+W saves and exits. Esc or submitting an empty form ends entry. `APPEND BLANK` writes a record of spaces immediately. |
+| `EDIT [RECORD n or scope]`, `CHANGE [FIELDS names] [scope] [FOR condition]` | Opens a single-record form. Tab, Shift+Tab and Up/Down select fields. PgUp/PgDn move between eligible records. Ctrl+U toggles the deletion mark, Ctrl+W saves and Esc discards pending edits. |
+| `BROWSE [FIELDS names] [NOAPPEND] [NOFOLLOW]` | Shows an 80×25 grid in the active order and honors `SET DELETED` and `SET FILTER`. Use the arrows, Tab, Shift+Tab and PgUp/PgDn to move. Type to replace a field. Shift+Left/Right moves within its value. Ctrl+U toggles the deletion mark, Ctrl+W or Ctrl+End saves and Esc discards pending edits. |
 | `DELETE [RECORD n\|ALL\|FOR expr]`, `RECALL [RECORD n\|ALL\|FOR expr]` | Sets or clears a deletion mark. The default scope is the current record. `RECALL` can reach marked rows with `SET DELETED ON`. |
 | `REPLACE field WITH expr [FOR expr]` | Writes the expression result to the current record or to visible records matching the filter. Enter dates as `YYYYMMDD` in a form or use a quoted date with `REPLACE`. |
 | `UPDATE ON key FROM alias REPLACE field WITH expr [, ...]` | Updates matching rows in the current work area from another open work area. Qualify source fields with `alias->field`. |
@@ -78,8 +79,8 @@ cargo run --locked -- run --profile dbase3 --dir target/write-demo
 ```
 
 1. Enter `CREATE STOCK`. Type `NAME`, `C`, and `12`, pressing Enter after each value. Press Enter to accept the empty decimal count. Enter a second field with `PRICE`, `N`, `8`, and `2`, then press Ctrl+W to save.
-2. Enter `APPEND`. Type `PENCIL`, press Tab, type `1.25`, and press Ctrl+W. Repeat `APPEND` for `ERASER` at `0.75`.
-3. Enter `GO TOP`, then `BROWSE`. Press Ctrl+T to mark `PENCIL` and Ctrl+W to save. Enter `PACK` to remove that row.
+2. Enter `APPEND`. Type `PENCIL`, press Tab, type `1.25`, and press Enter. In the next form, type `ERASER`, press Tab, type `0.75`, and press Ctrl+W to save and exit.
+3. Enter `GO TOP`, then `BROWSE`. Press Ctrl+U to mark `PENCIL` and Ctrl+W to save. Enter `PACK` to remove that row.
 
 Run these commands to create an index and find the remaining row.
 
@@ -88,6 +89,10 @@ INDEX ON UPPER(NAME) TO BYNAME
 SEEK 'ERASER'
 ? FOUND()
 ```
+
+`BROWSE FIELDS PRICE, NAME NOAPPEND` shows the two columns in that order and limits movement to existing records. With appending enabled, press Down at the last row to edit a new record. `NOFOLLOW` leaves related work-area cursors at their prior positions when the grid closes. A marked record shows `Del` in the status line, and the current grid retains its row selection until you reopen it.
+
+Use `EDIT RECORD 1` for a single physical row. `EDIT` and the legacy `EDIT n` open at the current or specified row and allow paging through records. `EDIT` and `CHANGE` also accept `ALL`, `REST`, and `NEXT n`. `CHANGE FIELDS PRICE ALL FOR PRICE < 1` opens a form limited to the `PRICE` field for each match. Record editing saves the DBF and rebuilds the active NDX together. Stage 8E has synthetic workflow coverage for the `dbase3` session. [Stage 8E tests](TESTING.md#stage-8e)
 
 Enter `MODIFY COMMAND SHOWSTOCK`, type these lines, and press Ctrl+W.
 

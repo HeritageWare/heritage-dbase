@@ -32,7 +32,7 @@ use crate::dbf::dbase3::{Field, FieldType, MAX_FILE_BYTES, Record, Table};
 use crate::read_input;
 use crate::runtime::dbase3::{Command as Navigation, Cursor, Position, WorkArea};
 use assist::Assist;
-use command::{Command, Scope};
+use command::{Command, Scan, Scope};
 use data::scope_bounds;
 use expression::{Context, Expression, Value, decode_field, display_field, field_value};
 use fullscreen::{Action, FullScreen, RecordMode};
@@ -48,7 +48,9 @@ const HELP: &[&str] = &[
     "LIST [OFF] [FOR expr]   DISPLAY [ALL | NEXT n | RECORD n] [OFF]",
     "DISPLAY STRUCTURE   LIST STRUCTURE   DISPLAY STATUS",
     "LOCATE FOR expr   CONTINUE   COUNT [FOR expr]   ? expr",
-    "CREATE table   APPEND [BLANK]   EDIT [n]   BROWSE",
+    "CREATE table   APPEND [BLANK]   EDIT [n | scope]",
+    "BROWSE [FIELDS names] [NOAPPEND] [NOFOLLOW]",
+    "CHANGE [FIELDS names] [scope] [FOR expr]",
     "DELETE | RECALL [RECORD n | ALL | FOR expr]   PACK",
     "REPLACE field WITH expr [FOR expr]",
     "UPDATE ON key FROM alias REPLACE field WITH expr [, ...]",
@@ -206,10 +208,18 @@ impl Session {
         } else if let Some(read) = self.pending_read.take() {
             self.read_key(read, key);
         } else if let Some(mut screen) = self.fullscreen.take() {
-            match screen.key(key, self.area().ok()) {
+            let action = screen.key(key, self.area().ok());
+            match action {
                 Action::Stay => self.fullscreen = Some(screen),
                 Action::Cancel => self.place_record_editor(&screen.editor),
-                Action::Save => match self.save_fullscreen(&screen.editor) {
+                Action::Save | Action::SaveNext => match self.save_fullscreen(&screen.editor) {
+                    Ok(()) if let Action::SaveNext = action => {
+                        let fullscreen::Editor::Records(records) = &mut screen.editor else {
+                            unreachable!("only APPEND saves and continues");
+                        };
+                        records.start_next_append();
+                        self.fullscreen = Some(screen);
+                    }
                     Ok(()) => self.place_record_editor(&screen.editor),
                     Err(error) => {
                         screen.error = Some(error);
@@ -329,9 +339,20 @@ impl Session {
             Command::EditLabel { name, create } => self.edit_label(name, create)?,
             Command::Label(form) => self.run_label(form)?,
             Command::Append { blank: true } => self.append_blank()?,
-            Command::Append { blank: false } => self.open_records(RecordMode::Append, None)?,
-            Command::Edit(number) => self.open_records(RecordMode::Edit, number)?,
-            Command::Browse => self.open_records(RecordMode::Browse, None)?,
+            Command::Append { blank: false } => self.open_append()?,
+            Command::Edit(number) => self.open_edit(number)?,
+            Command::EditScope(scope) => self.open_scoped_editor(
+                RecordMode::Edit,
+                None,
+                Scan {
+                    scope: Some(scope),
+                    ..Scan::default()
+                },
+            )?,
+            Command::Change { fields, scan } => {
+                self.open_scoped_editor(RecordMode::Change, fields, scan)?
+            }
+            Command::Browse(options) => self.open_browse(options)?,
             Command::Mark {
                 deleted,
                 scope,

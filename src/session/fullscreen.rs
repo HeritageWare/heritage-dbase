@@ -1,24 +1,22 @@
 //! Full-screen structure, record and command-file editors.
 
 mod label;
+mod records;
 mod report;
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use heritage_dos_console::{
     Attr, BoxStyle, COLS, CodePage, Color, KeyCode, KeyEvent, ROWS, ScreenBuffer,
 };
 
-use crate::dbf::dbase3::{Field, FieldType, Record, writer::FieldSpec};
+use crate::dbf::dbase3::{FieldType, writer::FieldSpec};
 use crate::dbf::{dbase2, dbase3};
 use crate::runtime::dbase3::WorkArea;
 
-use super::{
-    Profile,
-    expression::{decode_memo, display_field},
-};
+use super::Profile;
 pub(super) use label::LabelEditor;
+pub(super) use records::{RecordMode, Records};
 pub(super) use report::ReportEditor;
 
 const NORMAL: Attr = Attr::new(Color::LightGray, Color::Blue);
@@ -34,6 +32,7 @@ pub(super) const MAX_PROGRAM_BYTES: usize = 1024 * 1024;
 pub(super) enum Action {
     Stay,
     Save,
+    SaveNext,
     Cancel,
 }
 
@@ -72,19 +71,7 @@ impl FullScreen {
             Editor::Records(editor) => {
                 let area = area.expect("record editor has a table");
                 editor.draw(frame, area);
-                if editor.is_memo(area) {
-                    if editor.mode == RecordMode::Browse {
-                        "Arrows Move  Ctrl+N New line  Ctrl+T Delete/Recall  Ctrl+W Save  Esc Cancel"
-                    } else {
-                        "Enter/Tab Next  Ctrl+N New line  Ctrl+W Save  Esc Cancel"
-                    }
-                } else if editor.mode == RecordMode::Browse {
-                    "Arrows Move  PgUp/PgDn Page  Ctrl+T Delete/Recall  Ctrl+W Save  Esc Cancel"
-                } else if editor.mode == RecordMode::Edit {
-                    "Enter/Tab Next  PgUp/PgDn Record  Ctrl+W Save  Esc Cancel"
-                } else {
-                    "Enter/Tab Next  Up/Down Field  Ctrl+W Save  Esc Cancel"
-                }
+                editor.keys(area)
             }
             Editor::Program(editor) => {
                 editor.draw(frame);
@@ -115,19 +102,8 @@ impl FullScreen {
             }
             if let Editor::Records(editor) = &mut self.editor {
                 let area = area.expect("record editor has a table");
-                match key.code {
-                    KeyCode::Char('t' | 'T') if editor.mode == RecordMode::Browse => {
-                        editor.toggle(area);
-                        self.error = None;
-                    }
-                    KeyCode::Char('n' | 'N')
-                        if editor.position.is_some() && editor.is_memo(area) =>
-                    {
-                        editor.edit(area, KeyCode::Char('\n'));
-                        self.error = None;
-                    }
-                    _ => {}
-                }
+                self.error = None;
+                return editor.control_key(key.code, area);
             }
             return Action::Stay;
         }
@@ -137,7 +113,9 @@ impl FullScreen {
         self.error = None;
         match &mut self.editor {
             Editor::Create(editor) => return editor.key(key.code),
-            Editor::Records(editor) => editor.key(key, area.expect("record editor has a table")),
+            Editor::Records(editor) => {
+                return editor.key(key, area.expect("record editor has a table"));
+            }
             Editor::Program(editor) => editor.key(key.code),
             Editor::Report(editor) => editor.key(key.code),
             Editor::Label(editor) => editor.key(key.code),
@@ -351,310 +329,6 @@ impl Structure {
             }
         }
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum RecordMode {
-    Append,
-    Edit,
-    Browse,
-}
-
-#[derive(Default)]
-pub(super) struct Draft {
-    fields: BTreeMap<usize, Input>,
-    pub deleted: Option<bool>,
-}
-
-impl Draft {
-    pub fn is_dirty(&self) -> bool {
-        self.deleted.is_some() || self.fields.values().any(|input| input.dirty)
-    }
-
-    pub fn fields(&self) -> impl Iterator<Item = (usize, String)> + '_ {
-        self.fields
-            .iter()
-            .filter(|(_, input)| input.dirty)
-            .map(|(&index, input)| (index, input.text()))
-    }
-}
-
-pub(super) struct Records {
-    pub mode: RecordMode,
-    pub position: Option<usize>,
-    pub drafts: BTreeMap<usize, Draft>,
-    field: usize,
-    editing: bool,
-}
-
-impl Records {
-    pub fn new(mode: RecordMode, position: Option<usize>) -> Self {
-        Self {
-            mode,
-            position,
-            drafts: BTreeMap::new(),
-            field: 0,
-            editing: false,
-        }
-    }
-
-    fn key(&mut self, key: KeyEvent, area: &WorkArea<'_, '_>) {
-        if self.position.is_none() {
-            return;
-        }
-        let max = area.table().fields().len() - 1;
-        match (self.mode, key.code) {
-            (_, KeyCode::BackTab) | (RecordMode::Browse, KeyCode::Left)
-                if !key.modifiers.shift || key.code == KeyCode::BackTab =>
-            {
-                self.select_field(self.field.saturating_sub(1));
-            }
-            (_, KeyCode::Tab | KeyCode::Enter) | (RecordMode::Browse, KeyCode::Right)
-                if !key.modifiers.shift =>
-            {
-                self.select_field((self.field + 1).min(max));
-            }
-            (RecordMode::Browse, KeyCode::Up) => self.move_rows(area, -1),
-            (RecordMode::Browse, KeyCode::Down) => self.move_rows(area, 1),
-            (RecordMode::Browse, KeyCode::PageUp) => self.move_rows(area, -(HEIGHT as i32)),
-            (RecordMode::Browse, KeyCode::PageDown) => self.move_rows(area, HEIGHT as i32),
-            (RecordMode::Edit, KeyCode::PageUp) => self.move_rows(area, -1),
-            (RecordMode::Edit, KeyCode::PageDown) => self.move_rows(area, 1),
-            (_, KeyCode::Up) => self.select_field(self.field.saturating_sub(1)),
-            (_, KeyCode::Down) => self.select_field((self.field + 1).min(max)),
-            (
-                _,
-                KeyCode::Char(_)
-                | KeyCode::Left
-                | KeyCode::Right
-                | KeyCode::Home
-                | KeyCode::End
-                | KeyCode::Backspace
-                | KeyCode::Delete,
-            ) => {
-                self.edit(area, key.code);
-            }
-            _ => {}
-        }
-    }
-
-    fn select_field(&mut self, field: usize) {
-        self.field = field;
-        self.editing = false;
-    }
-
-    fn move_rows(&mut self, area: &WorkArea<'_, '_>, steps: i32) {
-        let mut rank = area.rank(self.position.expect("active row"));
-        for _ in 0..steps.unsigned_abs() {
-            let next = if steps > 0 {
-                area.ordered_records()
-                    .skip(rank + 1)
-                    .find(|record| area.is_visible(record))
-            } else {
-                area.ordered_records()
-                    .take(rank)
-                    .rev()
-                    .find(|record| area.is_visible(record))
-            };
-            let Some(record) = next else { break };
-            self.position = Some(record.number());
-            rank = area.rank(record.number());
-        }
-        self.editing = false;
-    }
-
-    fn edit(&mut self, area: &WorkArea<'_, '_>, key: KeyCode) {
-        let number = self.position.expect("active row");
-        let record = area.table().record(number);
-        let field = &area.table().fields()[self.field];
-        let draft = self.drafts.entry(number).or_default();
-        let replace = !self.editing && matches!(key, KeyCode::Char(ch) if !ch.is_control());
-        if replace {
-            draft.fields.insert(self.field, Input::default());
-        }
-        let input = draft
-            .fields
-            .entry(self.field)
-            .or_insert_with(|| initial(record.as_ref(), self.field, field));
-        self.editing = true;
-        let limit = match field.kind() {
-            FieldType::Logical => 7,
-            FieldType::Numeric => field.width() + 4,
-            FieldType::Memo => MAX_MEMO_EDIT_CHARS,
-            _ => field.width(),
-        };
-        if key == KeyCode::Char('\n') {
-            input.memo_break();
-        } else {
-            input.edit(key, limit);
-        }
-    }
-
-    fn is_memo(&self, area: &WorkArea<'_, '_>) -> bool {
-        area.table().fields()[self.field].kind() == FieldType::Memo
-    }
-
-    fn toggle(&mut self, area: &WorkArea<'_, '_>) {
-        if let Some(record) = self.position.and_then(|number| area.table().record(number)) {
-            let mark = &mut self.drafts.entry(record.number()).or_default().deleted;
-            *mark = Some(!mark.unwrap_or_else(|| record.deleted()));
-        }
-    }
-
-    fn draw(&self, frame: &mut ScreenBuffer, area: &WorkArea<'_, '_>) {
-        if self.mode == RecordMode::Browse {
-            self.draw_grid(frame, area);
-        } else {
-            self.draw_form(frame, area);
-        }
-    }
-
-    fn draw_form(&self, frame: &mut ScreenBuffer, area: &WorkArea<'_, '_>) {
-        let number = self.position.expect("form has a record number");
-        let name = if self.mode == RecordMode::Append {
-            "APPEND"
-        } else {
-            "EDIT"
-        };
-        write(
-            frame,
-            0,
-            2,
-            COLS - 4,
-            &format!(" {name}  Record {number} "),
-            TITLE,
-        );
-        let record = area.table().record(number);
-        let top = (self.field + 1).saturating_sub(HEIGHT);
-        for (index, field) in area
-            .table()
-            .fields()
-            .iter()
-            .enumerate()
-            .skip(top)
-            .take(HEIGHT)
-        {
-            let row = BODY + index - top;
-            write(frame, row, 3, 12, field.name(), TITLE);
-            let width = if field.kind() == FieldType::Memo {
-                COLS - 19
-            } else {
-                (field.width() + 1).clamp(10, COLS - 19)
-            };
-            self.draw_field(
-                frame,
-                (row, 16, width),
-                (record.as_ref(), number),
-                (index, field),
-                index == self.field,
-            );
-        }
-    }
-
-    fn draw_grid(&self, frame: &mut ScreenBuffer, area: &WorkArea<'_, '_>) {
-        write(frame, 0, 2, COLS - 4, " BROWSE ", TITLE);
-        write(frame, 2, 2, 8, "Record#", TITLE);
-        let fields = area.table().fields();
-        let mut left = self.field;
-        let mut width = grid_width(&fields[left]);
-        while left > 0 && width + grid_width(&fields[left - 1]) <= COLS - 13 {
-            left -= 1;
-            width += grid_width(&fields[left]);
-        }
-        let mut column = 12;
-        let mut columns = Vec::new();
-        for (index, field) in fields.iter().enumerate().skip(left) {
-            let width = grid_width(field);
-            if column + width >= COLS {
-                break;
-            }
-            write(frame, 2, column, width - 1, field.name(), TITLE);
-            columns.push((index, column, width - 1, field));
-            column += width;
-        }
-        let Some(number) = self.position else {
-            write(frame, BODY, 2, COLS - 4, "No records", NORMAL);
-            frame.set_cursor(2, 2);
-            return;
-        };
-        let rank = area.rank(number);
-        let top = area
-            .ordered_records()
-            .take(rank)
-            .rev()
-            .filter(|record| area.is_visible(record))
-            .nth(HEIGHT - 2)
-            .map_or(0, |record| area.rank(record.number()));
-        let mut rows = area
-            .ordered_records()
-            .skip(top)
-            .filter(|record| record.number() == number || area.is_visible(record));
-        for row in BODY..BODY + HEIGHT {
-            let Some(record) = rows.next() else { break };
-            let number = record.number();
-            let deleted = self
-                .drafts
-                .get(&number)
-                .and_then(|draft| draft.deleted)
-                .unwrap_or_else(|| record.deleted());
-            let marker = if deleted { '*' } else { ' ' };
-            write(frame, row, 2, 10, &format!("{number:>8}{marker}"), NORMAL);
-            for &(index, col, width, field) in &columns {
-                self.draw_field(
-                    frame,
-                    (row, col, width),
-                    (Some(&record), number),
-                    (index, field),
-                    self.position == Some(number) && index == self.field,
-                );
-            }
-        }
-    }
-
-    fn draw_field(
-        &self,
-        frame: &mut ScreenBuffer,
-        (row, column, width): (usize, usize, usize),
-        (record, number): (Option<&Record<'_>>, usize),
-        (index, field): (usize, &Field),
-        active: bool,
-    ) {
-        let draft = self
-            .drafts
-            .get(&number)
-            .and_then(|draft| draft.fields.get(&index));
-        if let Some(input) = draft {
-            input.draw(frame, row, column, width, active);
-        } else {
-            let mut input = if field.kind() == FieldType::Memo {
-                let memo = record
-                    .and_then(|record| record.memo(index))
-                    .unwrap_or_default();
-                Input::new(&decode_memo(&memo[..width.min(memo.len())]))
-            } else {
-                initial(record, index, field)
-            };
-            input.cursor = 0;
-            input.draw(frame, row, column, width, active);
-        }
-    }
-}
-
-fn grid_width(field: &Field) -> usize {
-    field.width().max(field.name().len()).clamp(4, 28) + 1
-}
-
-fn initial(record: Option<&Record<'_>>, index: usize, field: &Field) -> Input {
-    let Some(record) = record else {
-        return Input::default();
-    };
-    let text = display_field(record, index, field.kind());
-    let text = match field.kind() {
-        FieldType::Numeric => text.trim_ascii(),
-        FieldType::Memo => &text,
-        _ => text.trim_end_matches(' '),
-    };
-    Input::new(text)
 }
 
 pub(super) struct Program {

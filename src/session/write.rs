@@ -9,11 +9,12 @@ use crate::dbf::dbase3::{FieldType, MAX_FILE_BYTES, Record, Table, writer};
 use crate::read_input;
 use crate::runtime::dbase3::{Command as Navigation, WorkArea};
 
-use super::command::Scope;
+use super::command::{Browse, Scan, Scope};
 use super::expression::{Expression, Value};
 use super::files::{self, StagedFile};
 use super::fullscreen::{self, FullScreen, RecordMode, Records};
 use super::index::Index;
+use super::transfer::field_indexes;
 use super::{NO_TABLE, OpenTable, Profile, Session, area_number, matches_filter};
 
 pub(super) struct ActiveIndex {
@@ -178,41 +179,113 @@ impl Session {
         }
     }
 
-    pub(super) fn open_records(
-        &mut self,
-        mode: RecordMode,
-        number: Option<usize>,
-    ) -> Result<(), String> {
-        let area = self.area()?;
-        let table = area.table();
-        let cursor = area.cursor();
-        let position = match mode {
-            RecordMode::Append => Some(table.record_count() + 1),
-            RecordMode::Edit => Some(current_record(area, number)?),
-            RecordMode::Browse => {
-                if cursor.eof {
-                    area.ordered_records()
-                        .find(|record| area.is_visible(record))
-                        .map(|record| record.number())
-                } else {
-                    Some(cursor.recno)
-                }
-            }
+    pub(super) fn open_append(&mut self) -> Result<(), String> {
+        let table = self.area()?.table();
+        let fields = field_indexes(table, None)?;
+        let number = table.record_count() + 1;
+        let mode = RecordMode::Append {
+            multiple: matches!(self.profile, Profile::Dbase3),
         };
-        self.fullscreen = Some(FullScreen::new(fullscreen::Editor::Records(Records::new(
-            mode, position,
-        ))));
+        self.show_records(Records::new(mode, Vec::new(), 0, Some(number), fields));
         Ok(())
     }
 
+    pub(super) fn open_browse(&mut self, options: Browse<'_>) -> Result<(), String> {
+        let area = self.area()?;
+        let fields = field_indexes(area.table(), options.fields)?;
+        let rows = self.visible_editor_rows(area)?;
+        let cursor = area.cursor();
+        let row = if cursor.eof {
+            0
+        } else {
+            let rank = area.rank(cursor.recno);
+            rows.partition_point(|&number| area.rank(number) < rank)
+                .min(rows.len().saturating_sub(1))
+        };
+        let new_record = (!options.noappend && matches!(self.profile, Profile::Dbase3))
+            .then(|| area.table().record_count() + 1);
+        let mode = RecordMode::Browse {
+            nofollow: options.nofollow,
+        };
+        self.show_records(Records::new(mode, rows, row, new_record, fields));
+        Ok(())
+    }
+
+    pub(super) fn open_edit(&mut self, number: Option<usize>) -> Result<(), String> {
+        let area = self.area()?;
+        let current = current_record(area, number)?;
+        let fields = field_indexes(area.table(), None)?;
+        let mut rows = self.visible_editor_rows(area)?;
+        let rank = area.rank(current);
+        let row = rows.partition_point(|&number| area.rank(number) < rank);
+        if rows.get(row) != Some(&current) {
+            rows.insert(row, current);
+        }
+        self.show_records(Records::new(RecordMode::Edit, rows, row, None, fields));
+        Ok(())
+    }
+
+    pub(super) fn open_scoped_editor(
+        &mut self,
+        mode: RecordMode,
+        names: Option<Vec<&str>>,
+        mut scan: Scan<'_>,
+    ) -> Result<(), String> {
+        let area = self.area()?;
+        let fields = field_indexes(area.table(), names)?;
+        let mut rows = Vec::new();
+        if let (RecordMode::Edit, Some(Scope::Record(number))) = (mode, scan.scope) {
+            rows.push(current_record(area, Some(number))?);
+        } else {
+            if scan.scope.is_none() && scan.filter.is_none() {
+                scan.scope = Some(Scope::Current);
+            }
+            self.work().scan(&scan, |record, _| {
+                rows.push(record.number());
+                Ok(())
+            })?;
+        }
+        self.show_records(Records::new(mode, rows, 0, None, fields));
+        Ok(())
+    }
+
+    fn visible_editor_rows(&self, area: &WorkArea<'_, '_>) -> Result<Vec<usize>, &'static str> {
+        if self.areas[self.selected].filter.is_none() {
+            return Ok(area
+                .ordered_records()
+                .filter(|record| area.is_visible(record))
+                .map(|record| record.number())
+                .collect());
+        }
+        let mut rows = Vec::new();
+        self.work().scan(&Scan::default(), |record, _| {
+            rows.push(record.number());
+            Ok(())
+        })?;
+        Ok(rows)
+    }
+
+    fn show_records(&mut self, records: Records) {
+        self.fullscreen = Some(FullScreen::new(fullscreen::Editor::Records(records)));
+    }
+
     pub(super) fn place_record_editor(&mut self, editor: &fullscreen::Editor) {
-        if let fullscreen::Editor::Records(records) = editor
-            && records.mode != RecordMode::Append
-            && let Some(number) = records.position
-            && let Ok(area) = self.area_mut()
+        let fullscreen::Editor::Records(records) = editor else {
+            return;
+        };
+        if let Ok(area) = self.area_mut() {
+            let position = records
+                .position()
+                .filter(|&number| number <= area.table().record_count());
+            if let Some(number) = position.or_else(|| records.existing_position()) {
+                area.execute(Navigation::Go(number))
+                    .expect("selected record exists");
+            }
+        }
+        if !matches!(records.mode, RecordMode::Browse { nofollow: true })
+            && let Err(error) = self.sync_relation()
         {
-            area.execute(Navigation::Go(number))
-                .expect("selected record exists");
+            self.screen.line(error);
         }
     }
 
@@ -223,17 +296,19 @@ impl Session {
     }
 
     fn save_records(&mut self, records: &Records) -> Result<(), String> {
-        if records.mode != RecordMode::Append
-            && !records.drafts.values().any(fullscreen::Draft::is_dirty)
-        {
+        let appended = records.append_number();
+        let drafts = records.drafts.iter().filter(|&(number, draft)| {
+            draft.is_dirty() && (Some(*number) != records.new_record() || appended.is_some())
+        });
+        if appended.is_none() && drafts.clone().next().is_none() {
             return Ok(());
         }
         let table = self.area()?.table();
         let mut edit = writer::Edit::new(table);
-        if records.mode == RecordMode::Append {
+        if appended.is_some() {
             edit.append()?;
         }
-        for (&number, draft) in &records.drafts {
+        for (&number, draft) in drafts {
             for (index, text) in draft.fields() {
                 let field = &table.fields()[index];
                 edit.write_field(number, field, &text)
@@ -243,7 +318,12 @@ impl Session {
                 edit.mark(number, deleted);
             }
         }
-        self.commit(self.selected, edit, records.position)
+        let position = if appended.is_some() {
+            records.position()
+        } else {
+            records.existing_position()
+        };
+        self.commit(self.selected, edit, position)
     }
 
     pub(super) fn mark(
