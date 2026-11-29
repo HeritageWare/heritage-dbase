@@ -7,7 +7,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.99.1"
 license = "Apache-2.0"
-description = "Read-only tooling for historical DOS dBASE table profiles"
+description = "Tooling for historical DOS dBASE table profiles"
 publish = false
 
 [lints.rust]

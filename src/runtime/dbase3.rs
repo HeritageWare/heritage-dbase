@@ -112,6 +112,12 @@ pub struct WorkArea<'table, 'data> {
     source: TableSource<'table, 'data>,
     position: Position,
     hide_deleted: bool,
+    order: Option<RecordOrder>,
+}
+
+struct RecordOrder {
+    numbers: Vec<usize>,
+    ranks: Vec<usize>,
 }
 
 enum TableSource<'table, 'data> {
@@ -129,6 +135,7 @@ impl<'table, 'data> WorkArea<'table, 'data> {
             source,
             position: Position::Empty,
             hide_deleted,
+            order: None,
         };
         area.move_to_edge(false);
         area
@@ -211,11 +218,41 @@ impl<'table, 'data> WorkArea<'table, 'data> {
         self.move_outside(false);
     }
 
+    pub(crate) fn ordered_records(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = Record<'_>> + ExactSizeIterator + '_ {
+        (0..self.table().record_count()).map(|rank| {
+            let number = self
+                .order
+                .as_ref()
+                .map_or(rank + 1, |order| order.numbers[rank]);
+            self.table()
+                .record(number)
+                .expect("ordered physical record")
+        })
+    }
+
+    pub(crate) fn rank(&self, number: usize) -> usize {
+        let count = self.table().record_count();
+        self.order.as_ref().map_or(number - 1, |order| {
+            order.ranks.get(number - 1).copied().unwrap_or(count)
+        })
+    }
+
+    pub(crate) fn set_order(&mut self, numbers: Option<Vec<usize>>) {
+        self.order = numbers.map(|numbers| {
+            let mut ranks = vec![0; numbers.len()];
+            for (rank, &number) in numbers.iter().enumerate() {
+                ranks[number - 1] = rank;
+            }
+            RecordOrder { numbers, ranks }
+        });
+    }
+
     fn move_to_edge(&mut self, bottom: bool) {
         let number = {
             let mut records = self
-                .table()
-                .records()
+                .ordered_records()
                 .filter(|record| self.is_visible(record));
             let record = if bottom {
                 records.next_back()
@@ -234,16 +271,16 @@ impl<'table, 'data> WorkArea<'table, 'data> {
     fn skip(&mut self, offset: i32) {
         let size = self.table().record_count();
         let origin = match self.position {
-            Position::Record(number) | Position::Bof(number) => number,
-            Position::AfterLast => size + 1,
+            Position::Record(number) | Position::Bof(number) => self.rank(number),
+            Position::AfterLast => size,
             Position::Empty => return,
         };
         let steps = offset.unsigned_abs() as usize;
-        let records = self.table().records();
+        let records = self.ordered_records();
         let visible = |record: &Record<'_>| self.is_visible(record);
         self.position = if offset > 0 {
             records
-                .skip(origin)
+                .skip(origin + 1)
                 .filter(visible)
                 .nth(steps - 1)
                 .map_or(Position::AfterLast, |record| {
@@ -251,14 +288,13 @@ impl<'table, 'data> WorkArea<'table, 'data> {
                 })
         } else if let Some(record) = records
             .rev()
-            .skip(size + 1 - origin)
+            .skip(size - origin)
             .filter(visible)
             .nth(steps - 1)
         {
             Position::Record(record.number())
         } else {
-            self.table()
-                .records()
+            self.ordered_records()
                 .find(visible)
                 .map_or(Position::Empty, |record| Position::Bof(record.number()))
         };

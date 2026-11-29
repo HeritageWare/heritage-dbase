@@ -6,11 +6,13 @@ use std::ops::Range;
 
 use xbase_core::records::RecordArea;
 
+pub(crate) mod writer;
+
 const HEADER_WIDTH: usize = 32;
 const DESCRIPTOR_WIDTH: usize = 32;
 const MAX_FIELDS: usize = 128;
 
-/// Maximum input size of the initial read-only profile.
+/// Maximum DBF input and output size.
 pub const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -221,9 +223,22 @@ impl<'a> Table<'a> {
         })
     }
 
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
     /// Look up a record by one-based physical number, including deleted rows.
     pub fn record(&self, number: usize) -> Option<Record<'_>> {
-        self.records().nth(number.checked_sub(1)?)
+        let index = number.checked_sub(1)?;
+        if index >= self.record_count {
+            return None;
+        }
+        let start = self.record_range.start + index * self.record_width;
+        Some(Record {
+            bytes: &self.bytes[start..start + self.record_width],
+            fields: &self.fields,
+            number,
+        })
     }
 }
 

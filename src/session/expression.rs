@@ -58,6 +58,7 @@ pub(super) struct Context<'a, 'data> {
     pub record: Option<&'a Record<'data>>,
     pub cursor: Option<Cursor>,
     pub count: usize,
+    pub found: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -160,6 +161,7 @@ pub(super) enum Function {
     Bof,
     Eof,
     Deleted,
+    Found,
     Trim,
     Upper,
     Lower,
@@ -173,6 +175,7 @@ impl Function {
             "BOF" => Ok(Self::Bof),
             "EOF" => Ok(Self::Eof),
             "DELETED" => Ok(Self::Deleted),
+            "FOUND" => Ok(Self::Found),
             "TRIM" => Ok(Self::Trim),
             "UPPER" => Ok(Self::Upper),
             "LOWER" => Ok(Self::Lower),
@@ -197,6 +200,9 @@ impl Function {
                 Self::Lower => text.to_lowercase(),
                 _ => unreachable!("validated function arguments"),
             }));
+        }
+        if matches!(self, Self::Found) {
+            return Ok(Value::Logical(context.found));
         }
         let cursor = context.cursor.ok_or("No database in use")?;
         Ok(match self {
@@ -243,6 +249,9 @@ impl Binary {
     }
 
     fn evaluate(self, left: Value, right: Value) -> Result<Value, &'static str> {
+        if let (Self::Add, Value::Text(left), Value::Text(right)) = (self, &left, &right) {
+            return Ok(Value::Text(format!("{left}{right}")));
+        }
         match self {
             Self::Add | Self::Subtract | Self::Multiply | Self::Divide => {
                 let left = left.number()?;
@@ -492,6 +501,7 @@ mod tests {
                 record: None,
                 cursor: None,
                 count: 0,
+                found: false,
             })
             .map(|value| value.to_string())
     }
