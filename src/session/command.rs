@@ -16,6 +16,11 @@ pub(super) enum Command<'a> {
         create: bool,
     },
     Report(ReportForm<'a>),
+    EditLabel {
+        name: &'a str,
+        create: bool,
+    },
+    Label(LabelForm<'a>),
     Append {
         blank: bool,
     },
@@ -31,6 +36,11 @@ pub(super) enum Command<'a> {
         value: &'a str,
         filter: Option<&'a str>,
     },
+    Update {
+        key: &'a str,
+        alias: &'a str,
+        replacements: Vec<(&'a str, &'a str)>,
+    },
     Pack,
     Zap,
     SetFilter(Option<&'a str>),
@@ -40,6 +50,10 @@ pub(super) enum Command<'a> {
         fields: Option<Vec<&'a str>>,
         scan: Scan<'a>,
         format: TransferFormat,
+    },
+    CopyStructure {
+        file: &'a str,
+        fields: Option<Vec<&'a str>>,
     },
     AppendFrom {
         file: &'a str,
@@ -67,6 +81,8 @@ pub(super) enum Command<'a> {
     Navigate(Navigation),
     SetStatus(bool),
     SetHeading(bool),
+    SetExact(bool),
+    SetSafety(bool),
     List {
         scope: Scope,
         off: bool,
@@ -92,6 +108,13 @@ pub(super) struct ReportForm<'a> {
     pub filter: Option<&'a str>,
     pub plain: bool,
     pub noeject: bool,
+    pub output: Option<&'a str>,
+}
+
+pub(super) struct LabelForm<'a> {
+    pub name: &'a str,
+    pub scan: Scan<'a>,
+    pub sample: bool,
     pub output: Option<&'a str>,
 }
 
@@ -155,11 +178,17 @@ impl<'a> Command<'a> {
                         name: required_filename(name)?,
                         create: true,
                     })
+                } else if kind.eq_ignore_ascii_case("LABEL") && !name.is_empty() {
+                    Ok(Self::EditLabel {
+                        name: required_filename(name)?,
+                        create: true,
+                    })
                 } else {
                     Ok(Self::Create(required_filename(rest)?))
                 }
             }
             "REPORT" | "REPO" => Ok(Self::Report(report_form(rest)?)),
+            "LABEL" | "LABE" => Ok(Self::Label(label_form(rest)?)),
             "APPEND" | "APPE" if rest.eq_ignore_ascii_case("BLANK") => {
                 Ok(Self::Append { blank: true })
             }
@@ -176,12 +205,17 @@ impl<'a> Command<'a> {
             "DELETE" | "DELE" => mark(rest, true),
             "RECALL" | "RECA" => mark(rest, false),
             "REPLACE" | "REPL" => replace(rest),
+            "UPDATE" | "UPDA" => update(rest).map_err(str::to_owned),
             "PACK" => no_operands(rest, Self::Pack),
             "ZAP" => no_operands(rest, Self::Zap),
             "SUM" => Ok(Self::Aggregate(aggregate(rest, false)?)),
             "AVERAGE" | "AVER" => Ok(Self::Aggregate(aggregate(rest, true)?)),
             "COPY" => {
                 let (keyword, source) = word(rest);
+                if keyword.eq_ignore_ascii_case("STRUCTURE") || keyword.eq_ignore_ascii_case("STRU")
+                {
+                    return copy_structure(source).map_err(str::to_owned);
+                }
                 if !keyword.eq_ignore_ascii_case("TO") {
                     return Err(SYNTAX.into());
                 }
@@ -217,6 +251,12 @@ impl<'a> Command<'a> {
                 let (kind, name) = word(rest);
                 if kind.eq_ignore_ascii_case("REPORT") {
                     return Ok(Self::EditReport {
+                        name: required_filename(name)?,
+                        create: false,
+                    });
+                }
+                if kind.eq_ignore_ascii_case("LABEL") {
+                    return Ok(Self::EditLabel {
                         name: required_filename(name)?,
                         create: false,
                     });
@@ -257,6 +297,10 @@ impl<'a> Command<'a> {
                 | Self::SetFilter(_)
                 | Self::Aggregate(_)
                 | Self::Copy { .. }
+                | Self::CopyStructure { .. }
+                | Self::Update { .. }
+                | Self::SetExact(_)
+                | Self::SetSafety(_)
                 | Self::AppendFrom { .. }
                 | Self::Zap
                 | Self::Sort { .. }
@@ -267,6 +311,8 @@ impl<'a> Command<'a> {
                 | Self::Modify(_)
                 | Self::EditReport { .. }
                 | Self::Report(_)
+                | Self::EditLabel { .. }
+                | Self::Label(_)
                 | Self::Do(_)
         )
     }
@@ -373,6 +419,38 @@ fn replace(input: &str) -> Result<Command<'_>, String> {
     })
 }
 
+fn update(input: &str) -> Result<Command<'_>, &'static str> {
+    let (on, rest) = word(input);
+    let (key, rest) = word(rest);
+    let (from, rest) = word(rest);
+    let (alias, rest) = word(rest);
+    let (replace, mut rest) = word(rest);
+    if !on.eq_ignore_ascii_case("ON")
+        || !from.eq_ignore_ascii_case("FROM")
+        || !matches!(replace.to_ascii_uppercase().as_str(), "REPLACE" | "REPL")
+        || !identifier(key)
+    {
+        return Err(SYNTAX);
+    }
+    let mut replacements = Vec::new();
+    loop {
+        let (field, tail) = word(rest);
+        let (with, source) = word(tail);
+        if !identifier(field) || !with.eq_ignore_ascii_case("WITH") {
+            return Err(SYNTAX);
+        }
+        let (expression, tail) = Expression::comma_prefix(source)?;
+        replacements.push((field, expression));
+        let Some(tail) = tail else { break };
+        rest = tail;
+    }
+    Ok(Command::Update {
+        key,
+        alias,
+        replacements,
+    })
+}
+
 fn index(input: &str) -> Result<Command<'_>, String> {
     let (keyword, rest) = word(input);
     let (expression, file) = split_keyword(rest, "TO").ok_or(SYNTAX)?;
@@ -467,6 +545,8 @@ fn setting(input: &str) -> Result<Command<'_>, String> {
         "DELETED" | "DELE" => Ok(Command::Navigate(Navigation::SetDeleted(enabled))),
         "STATUS" | "STAT" => Ok(Command::SetStatus(enabled)),
         "HEADING" | "HEAD" => Ok(Command::SetHeading(enabled)),
+        "EXACT" | "EXAC" => Ok(Command::SetExact(enabled)),
+        "SAFETY" | "SAFE" => Ok(Command::SetSafety(enabled)),
         _ => Err(SYNTAX.to_owned()),
     }
 }
@@ -476,18 +556,17 @@ fn identifiers(input: &str) -> Result<Vec<&str>, &'static str> {
         .split(',')
         .map(|name| {
             let name = name.trim();
-            let mut bytes = name.bytes();
-            if bytes
-                .next()
-                .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == b'_')
-                && bytes.all(|ch| ch.is_ascii_alphanumeric() || ch == b'_')
-            {
-                Ok(name)
-            } else {
-                Err(SYNTAX)
-            }
+            identifier(name).then_some(name).ok_or(SYNTAX)
         })
         .collect()
+}
+
+fn identifier(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == b'_')
+        && bytes.all(|ch| ch.is_ascii_alphanumeric() || ch == b'_')
 }
 
 const SCOPES: &[&str] = &["ALL", "REST", "NEXT", "RECORD", "RECO"];
@@ -632,6 +711,24 @@ fn transfer(source: &str, copy: bool) -> Result<Command<'_>, &'static str> {
     })
 }
 
+fn copy_structure(source: &str) -> Result<Command<'_>, &'static str> {
+    let (to, source) = word(source);
+    if !to.eq_ignore_ascii_case("TO") {
+        return Err(SYNTAX);
+    }
+    let (file, tail) = filename_prefix(source)?;
+    let fields = if tail.is_empty() {
+        None
+    } else {
+        let (fields, names) = word(tail);
+        if !fields.eq_ignore_ascii_case("FIELDS") {
+            return Err(SYNTAX);
+        }
+        Some(identifiers(names)?)
+    };
+    Ok(Command::CopyStructure { file, fields })
+}
+
 fn transfer_format(source: &str) -> Result<(TransferFormat, &str), &'static str> {
     use heritage_dos_console::{CodePage, encode_char};
 
@@ -733,6 +830,59 @@ fn input(source: &str, kind: InputKind) -> Result<Command<'_>, &'static str> {
         return Err(SYNTAX);
     }
     Ok(Command::Input(kind, prompt, variable))
+}
+
+fn label_form(input: &str) -> Result<LabelForm<'_>, &'static str> {
+    const CLAUSES: &[&str] = &[
+        "ALL", "REST", "NEXT", "RECORD", "RECO", "FOR", "WHILE", "SAMPLE", "TO",
+    ];
+    let (form, rest) = word(input);
+    if !form.eq_ignore_ascii_case("FORM") {
+        return Err(SYNTAX);
+    }
+    let (name, mut rest) = filename_prefix(rest)?;
+    let mut label = LabelForm {
+        name,
+        scan: Scan::default(),
+        sample: false,
+        output: None,
+    };
+    while !rest.is_empty() {
+        let (keyword, operand) = word(rest);
+        let keyword = keyword.to_ascii_uppercase();
+        rest = match keyword.as_str() {
+            "FOR" if label.scan.filter.is_none() => {
+                let (condition, tail) = predicate(operand, CLAUSES)?;
+                label.scan.filter = Some(condition);
+                tail
+            }
+            "WHILE" if label.scan.while_true.is_none() => {
+                let (condition, tail) = predicate(operand, CLAUSES)?;
+                label.scan.while_true = Some(condition);
+                tail
+            }
+            "SAMPLE" if !label.sample => {
+                label.sample = true;
+                operand
+            }
+            "TO" if label.output.is_none() => {
+                let (file, operand) = word(operand);
+                if !file.eq_ignore_ascii_case("FILE") {
+                    return Err(SYNTAX);
+                }
+                let (output, tail) = filename_prefix(operand)?;
+                label.output = Some(output);
+                tail
+            }
+            _ if label.scan.scope.is_none() => {
+                let (selection, tail) = scope(&keyword, operand)?;
+                label.scan.scope = Some(selection);
+                tail
+            }
+            _ => return Err(SYNTAX),
+        };
+    }
+    Ok(label)
 }
 
 fn report_form(input: &str) -> Result<ReportForm<'_>, &'static str> {

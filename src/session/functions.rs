@@ -10,7 +10,7 @@ use super::WorkAreas;
 use super::expression::{Context, Expression, Value, finite};
 use super::files;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct Date {
     year: u16,
     month: u8,

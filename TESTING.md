@@ -84,3 +84,12 @@ cargo test --locked --test stage3e
 The Stage 4E suite exercises the live `dbase3` prompt with synthetic fixtures. It checks every added function, CP437 character positions, numeric and date errors, case-insensitive variables, input and PRG resumption, indexed literal searches, and filters in ordered scans and related work areas. Data tests check aggregate scopes and conditions, DBF projections and sorting, exact SDF and delimited bytes, rejection of malformed imports, and DBF, DBT and NDX state after `ZAP` and reopening.
 
 These tests provide `implemented-unverified` evidence for the dBASE III Plus-style syntax added to the DOS dBASE III session. [Functions and data commands](README.md#dbase-iii-functions-and-data-commands)
+
+## Stage 5H
+
+```sh
+cargo test --locked --lib session::label
+cargo test --locked --test stage5h
+```
+
+The binary codec tests use independently authored `.LBL` bytes based on the published layout. The headless DOS dBASE III 1.00 tests exercise label editing and cancellation, CP437 multi-column output and sample repetition, scoped scans, empty DBF and DBT schema copies, atomic batch updates, session settings, and seeking through an active NDX after `PACK` and reopening. All test inputs are generated in the suite. This provides specification-derived layout evidence and implementation-only workflow evidence. [Published LBL layout](https://www.clicketyclick.dk/databases/xbase/format/lbl.html)

@@ -37,6 +37,7 @@ Use Left, Right, Home, End, Backspace, and Delete to edit and Up or Down to reca
 | `GO TOP`, `GO BOTTOM`, `GO n`, `GOTO n`, `SKIP [n]` | Moves by the active index for `TOP`, `BOTTOM` and `SKIP`. A record number always selects a physical row. See the [navigation profile](specs/dbase3-navigation.md) for unindexed movement. |
 | `SET DELETED ON\|OFF` | Controls visibility during scans and relative navigation. The default is `OFF`. Physical record selection can still address a marked row. |
 | `SET STATUS ON\|OFF`, `SET HEADING ON\|OFF` | Toggles the bottom status line and record column headings. Their defaults are `OFF` and `ON`, respectively. |
+| `SET EXACT ON\|OFF`, `SET SAFETY ON\|OFF` | Controls character comparisons and protection of existing DBF transfer destinations, label definitions and label text exports. The defaults are `OFF` and `ON`, respectively. |
 | `LIST [columns] [OFF] [FOR expr]` | Lists matching visible rows in the active order and ends at EOF. `OFF` suppresses record numbers. Asterisks mark deleted rows. |
 | `DISPLAY [ALL\|NEXT n\|RECORD n] [columns] [OFF] [FOR expr]` | Shows the current row by default. `ALL` scans the table, `NEXT n` starts at the cursor and shows up to `n` visible rows, and `RECORD n` selects one physical row. |
 | `DISPLAY STRUCTURE`, `LIST STRUCTURE`, `DISPLAY STATUS [area]` | Shows the DBF descriptors or the table, alias, cursor flags and settings for the selected or named work area. |
@@ -46,17 +47,20 @@ Use Left, Right, Home, End, Backspace, and Delete to edit and Up or Down to reca
 | `BROWSE` | Shows a grid in the active order. Move with the arrows and PgUp/PgDn. Type to replace the selected field or use Shift+Left/Right to move within its value. Ctrl+T toggles the deletion mark. Ctrl+W saves and exits, and Esc discards pending edits. |
 | `DELETE [RECORD n\|ALL\|FOR expr]`, `RECALL [RECORD n\|ALL\|FOR expr]` | Sets or clears a deletion mark. The default scope is the current record. `RECALL` can reach marked rows with `SET DELETED ON`. |
 | `REPLACE field WITH expr [FOR expr]` | Writes the expression result to the current record or to visible records matching the filter. Enter dates as `YYYYMMDD` in a form or use a quoted date with `REPLACE`. |
+| `UPDATE ON key FROM alias REPLACE field WITH expr [, ...]` | Updates matching rows in the current work area from another open work area. Qualify source fields with `alias->field`. |
 | `PACK` | Removes marked records, renumbers surviving records, compacts DBT memo blocks and rebuilds the active index. |
 | `INDEX ON expr TO file[.ndx]`, `SET INDEX TO [file[.ndx]]` | Creates and activates an NDX index or attaches an existing one. Omit the filename from `SET INDEX TO` to return to physical order. |
 | `SET RELATION TO [expr INTO alias]` | Links the current work area to an open child area. Enter `SET RELATION TO` to clear the link. `DISPLAY STATUS [area]` shows the active relation. |
 | `SEEK expr`, `? expr` | Seeks a numeric key or character prefix in the active index, or prints an expression result. `FOUND()` reports the result of the last `SEEK`, `LOCATE` or `CONTINUE`. |
 | `CREATE REPORT name`, `MODIFY REPORT name` | Opens the 80×25 report definition editor. Ctrl+W saves the `.frm` and Esc cancels. |
 | `REPORT FORM name [HEADING text] [FOR expr] [PLAIN] [NOEJECT] [TO FILE file]` | Runs a saved report in the active work area with optional row filtering, heading override and text export. |
+| `CREATE LABEL name`, `MODIFY LABEL name` | Opens the 80×25 label editor. Tab selects dimensions, remarks and line expressions. Ctrl+W saves the `.lbl` and Esc cancels. |
+| `LABEL FORM name [scope] [FOR expr] [WHILE expr] [SAMPLE] [TO FILE file]` | Renders mailing labels to the screen or exports CP437 text with DOS line endings. |
 | `MODIFY COMMAND file[.prg]`, `DO file[.prg]` | Edits and runs a PRG. Use arrows, Enter and Backspace to edit, Ctrl+W to save as CP437 with DOS line endings, or Esc to cancel. |
 | `ASSIST` or F2 | Opens the dBASE III pull-down menu. Esc returns to the dot prompt. |
 | `DIR`, `CLEAR`, `HELP`, `QUIT` | Lists local DBF sizes and record counts, clears the screen, shows command help, or exits. |
 
-Keywords are case-insensitive. Longer keywords accept familiar four-letter forms such as `DISP STRU`, `SET DELE ON`, and `CONT`. Expressions accept fields, quoted strings, decimal numbers, `.T.` and `.F.`, parentheses, arithmetic, comparisons, and `.AND.`, `.OR.`, and `.NOT.`. Expressions also accept session variables and standard functions. Text comparisons are case-sensitive and ignore right padding. `+` concatenates two character values.
+Keywords are case-insensitive. Longer keywords accept familiar four-letter forms such as `DISP STRU`, `SET DELE ON`, and `CONT`. Expressions accept fields, quoted strings, decimal numbers, `.T.` and `.F.`, parentheses, arithmetic, comparisons, and `.AND.`, `.OR.`, and `.NOT.`. Expressions also accept session variables and standard functions. Text comparisons are case-sensitive. With `SET EXACT OFF`, the right operand can match a prefix of the left operand. `SET EXACT ON` compares both strings after removing trailing spaces. `+` concatenates two character values.
 
 The headless mode replays UTF-8 keys through the same session and prints 25 rows of 80 characters plus the final cursor position and visibility. Each script line names a key or supplies text after `TEXT:`.
 
@@ -210,6 +214,14 @@ Character positions start at 1. `ASC` and `CHR` use CP437. `TRANSFORM` formats c
 Transfer commands default to DBF. `TYPE SDF` uses fixed-width fields. `TYPE DELIMITED` uses comma separators and double-quoted character fields. `WITH 'x'` selects a different quote character and `WITH BLANK` selects an unquoted space separator. Text transfers use CP437 and DOS line endings and omit memo fields. Text paths without an extension default to `.txt`.
 
 Stage 4E adds dBASE III Plus-style commands and functions to the `dbase3` session. Its coverage comes from synthetic tests. [Stage 4E tests](TESTING.md#stage-4e)
+
+### dBASE III labels and schema transfer
+
+Set the width, height, left margin, vertical line gap, horizontal space gap and number of labels across in `CREATE LABEL MAIL`. Enter one expression for each label line, such as `TRIM(NAME)` or `TRIM(CITY) + ', ' + STATE`, then press Ctrl+W. `LABEL FORM MAIL FOR STATE = 'CA' TO FILE MAIL.TXT` prints matching records in the active order. Use `ALL`, `REST`, `NEXT n` or `RECORD n` to select a scope. `SAMPLE` shows a band of asterisks. Press Y to repeat, N to continue or Esc to cancel. Screen output shows the first 80 columns of a band, and text exports include its full width.
+
+`COPY STRUCTURE TO file [FIELDS names]` creates an empty DBF and an empty DBT if the selected schema includes memo fields. `UPDATE ON` matches same-named keys of the same type in both tables. Character keys compare their complete values after trimming trailing spaces. If multiple visible source rows match, the first in source order supplies the replacement values. Replacement expressions see the target row before the update and can reference the matching source row by alias.
+
+The label codec follows the published 1,034-byte `.LBL` layout with CP437 text slots and little-endian dimensions. Stage 5H command behavior and screen fidelity for DOS dBASE III 1.00 have synthetic test coverage. Original DOS execution and label round-trips remain unverified. [Published LBL layout](https://www.clicketyclick.dk/databases/xbase/format/lbl.html) · [Stage 5H tests](TESTING.md#stage-5h)
 
 ### dBASE III ASSIST
 

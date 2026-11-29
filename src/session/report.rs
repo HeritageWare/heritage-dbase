@@ -255,7 +255,7 @@ impl Session {
             self.screen
                 .line(&format!("Report written to {}", file_name(&path)));
         } else {
-            self.report_output = Some(Output::new(bytes));
+            self.print_output = Some(Output::new(bytes));
         }
         self.area_mut()?.move_to_eof();
         self.sync_relation()?;
@@ -420,7 +420,7 @@ pub(super) struct Output {
 }
 
 impl Output {
-    fn new(bytes: Vec<u8>) -> Self {
+    pub(super) fn new(bytes: Vec<u8>) -> Self {
         let mut output = Self {
             buffer: ScreenBuffer::new(CodePage::Cp437),
             bytes,
@@ -467,13 +467,17 @@ impl Output {
         if self.bytes.get(self.next) == Some(&EJECT) {
             self.next += 1;
         }
-        self.buffer
-            .clear_region(PAGE_LINES, 0, PAGE_LINES, COLS - 1, FOOTER);
         let footer = if self.next == self.bytes.len() {
             "Enter or Space Return  Esc Close"
         } else {
             "Enter, Space or PgDn Next page  Esc Close"
         };
+        self.set_footer(footer);
+    }
+
+    pub(super) fn set_footer(&mut self, footer: &str) {
+        self.buffer
+            .clear_region(PAGE_LINES, 0, PAGE_LINES, COLS - 1, FOOTER);
         self.buffer.write_str(PAGE_LINES, 0, footer, FOOTER);
     }
 }

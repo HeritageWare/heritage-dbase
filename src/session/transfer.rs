@@ -8,7 +8,7 @@ use crate::read_input;
 use super::command::{Scan, TransferFormat};
 use super::expression::{Expression, decode_field, field_value};
 use super::files::{self, StagedFile};
-use super::write::{create_table, ensure_new, io_error, read_memos};
+use super::write::{ensure_new, io_error, read_memos};
 use super::{Session, matches_filter};
 
 impl Session {
@@ -20,14 +20,7 @@ impl Session {
         format: TransferFormat,
     ) -> Result<(), String> {
         let table = self.area()?.table();
-        let indexes = if let Some(fields) = fields {
-            fields
-                .into_iter()
-                .map(|field| field_index(table, field))
-                .collect::<Result<Vec<_>, _>>()?
-        } else {
-            (0..table.fields().len()).collect()
-        };
+        let indexes = field_indexes(table, fields)?;
         let work = self.work();
         if format != TransferFormat::Dbf
             && indexes
@@ -55,6 +48,16 @@ impl Session {
                 .map_err(io_error)?;
         }
         Ok(())
+    }
+
+    pub(super) fn copy_structure(
+        &self,
+        file: &str,
+        fields: Option<Vec<&str>>,
+    ) -> Result<(), String> {
+        let table = self.area()?.table();
+        let indexes = field_indexes(table, fields)?;
+        self.publish_table(file, &output_layout(table, &indexes)?)
     }
 
     pub(super) fn sort_to(
@@ -109,8 +112,7 @@ impl Session {
 
     fn publish_table(&self, file: &str, table: &Table<'_>) -> Result<(), String> {
         let path = files::named_path(&self.directory, file, "dbf").map_err(io_error)?;
-        ensure_new(&path).map_err(io_error)?;
-        create_table(&path, table)?;
+        self.publish_database(&path, table)?;
         Ok(())
     }
 
@@ -173,12 +175,23 @@ impl Session {
     }
 }
 
-fn field_index(table: &Table<'_>, name: &str) -> Result<usize, &'static str> {
+pub(super) fn field_index(table: &Table<'_>, name: &str) -> Result<usize, &'static str> {
     table
         .fields()
         .iter()
         .position(|field| field.name().eq_ignore_ascii_case(name))
         .ok_or("Variable not found")
+}
+
+fn field_indexes(table: &Table<'_>, fields: Option<Vec<&str>>) -> Result<Vec<usize>, &'static str> {
+    if let Some(fields) = fields {
+        fields
+            .into_iter()
+            .map(|field| field_index(table, field))
+            .collect()
+    } else {
+        Ok((0..table.fields().len()).collect())
+    }
 }
 
 fn output_layout(table: &Table<'_>, indexes: &[usize]) -> Result<Table<'static>, String> {

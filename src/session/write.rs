@@ -86,6 +86,51 @@ impl OpenTable {
 }
 
 impl Session {
+    pub(super) fn publish_database(&self, target: &Path, table: &Table<'_>) -> Result<(), String> {
+        let (path, exists) = output_path(target, "dbf").map_err(io_error)?;
+        if !exists {
+            ensure_new(&path).map_err(io_error)?;
+            create_table(&path, table)?;
+            return Ok(());
+        }
+        if self.safety {
+            return Err("File already exists".into());
+        }
+        if self
+            .areas
+            .iter()
+            .filter_map(|state| state.table.as_ref())
+            .any(|open| open.dbf_path == path)
+        {
+            return Err("Destination table is in use".into());
+        }
+        let _dbf_lock = lock_file(&path, File::try_lock).map_err(io_error)?;
+        let dbf = StagedFile::new(&path, table.bytes()).map_err(io_error)?;
+        let Some(memo) = table.memo_bytes() else {
+            return dbf.replace().map_err(io_error);
+        };
+        let target = path.with_extension("dbt");
+        let (path, exists) = output_path(&target, "dbt").map_err(io_error)?;
+        if self
+            .areas
+            .iter()
+            .filter_map(|state| state.table.as_ref())
+            .any(|open| open.memo_path.as_ref() == Some(&path))
+        {
+            return Err("Destination memo file is in use".into());
+        }
+        if exists {
+            let _lock = lock_file(&path, File::try_lock).map_err(io_error)?;
+            let original = read_input(&path, MAX_FILE_BYTES).map_err(io_error)?;
+            let update = SidecarUpdate::stage(&path, &original, memo).map_err(io_error)?;
+            publish_update(&dbf, &[update])
+        } else {
+            ensure_new(&path).map_err(io_error)?;
+            let dbt = StagedFile::new(&path, memo).map_err(io_error)?;
+            publish_with_new_memo(&dbt, &path, || dbf.replace())
+        }
+    }
+
     pub(super) fn create(&mut self, name: &str) -> Result<(), String> {
         let path = files::named_path(&self.directory, name, "dbf").map_err(io_error)?;
         ensure_new(&path).map_err(io_error)?;
@@ -115,6 +160,7 @@ impl Session {
                 Ok(())
             }
             fullscreen::Editor::Report(editor) => self.save_report(editor),
+            fullscreen::Editor::Label(editor) => self.save_label(editor),
             fullscreen::Editor::Records(records) => self.save_records(records),
             fullscreen::Editor::Program(program) => {
                 let bytes = program.bytes()?;
@@ -298,7 +344,9 @@ impl Session {
         let table = self.area()?.table();
         let mut edit = writer::Edit::new(table);
         edit.pack(table.fields())?;
-        self.commit(self.selected, edit, None)
+        self.commit(self.selected, edit, None)?;
+        self.sync_relation()?;
+        Ok(())
     }
 
     pub(super) fn commit(
@@ -452,7 +500,7 @@ impl Session {
     }
 }
 
-fn replacement(kind: FieldType, value: Value) -> Result<String, &'static str> {
+pub(super) fn replacement(kind: FieldType, value: Value) -> Result<String, &'static str> {
     match (kind, value) {
         (FieldType::Character | FieldType::Date | FieldType::Memo, Value::Text(text)) => Ok(text),
         (FieldType::Date, Value::Date(value)) => Ok(value.disk()),
@@ -491,13 +539,22 @@ pub(super) fn create_table(path: &Path, table: &Table<'_>) -> Result<Option<Path
     let memo_path = path.with_extension("dbt");
     ensure_new(&memo_path).map_err(io_error)?;
     let dbt = StagedFile::new(&memo_path, bytes).map_err(io_error)?;
+    publish_with_new_memo(&dbt, &memo_path, || dbf.create())?;
+    Ok(Some(memo_path))
+}
+
+fn publish_with_new_memo(
+    dbt: &StagedFile,
+    memo_path: &Path,
+    publish_dbf: impl FnOnce() -> io::Result<()>,
+) -> Result<(), String> {
     dbt.create().map_err(io_error)?;
-    if let Err(error) = dbf.create() {
-        fs::remove_file(&memo_path)
+    if let Err(error) = publish_dbf() {
+        fs::remove_file(memo_path)
             .map_err(|rollback| format!("{error}. Cannot remove staged DBT: {rollback}"))?;
         return Err(io_error(error));
     }
-    Ok(Some(memo_path))
+    Ok(())
 }
 
 struct SidecarUpdate {

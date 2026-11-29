@@ -9,11 +9,13 @@ mod fullscreen;
 mod functions;
 mod index;
 mod input;
+mod label;
 mod program;
 mod relation;
 mod report;
 mod screen;
 mod transfer;
+mod update;
 mod write;
 
 use std::collections::HashMap;
@@ -41,21 +43,25 @@ use write::ActiveIndex;
 const NO_TABLE: &str = "No database in use";
 const HELP: &[&str] = &[
     "USE [table[.dbf]]   GO TOP | BOTTOM | n   GOTO n   SKIP [n]",
-    "SET DELETED | STATUS | HEADING ON | OFF",
+    "SET DELETED | STATUS | HEADING | EXACT | SAFETY ON | OFF",
     "LIST [OFF] [FOR expr]   DISPLAY [ALL | NEXT n | RECORD n] [OFF]",
     "DISPLAY STRUCTURE   LIST STRUCTURE   DISPLAY STATUS",
     "LOCATE FOR expr   CONTINUE   COUNT [FOR expr]   ? expr",
     "CREATE table   APPEND [BLANK]   EDIT [n]   BROWSE",
     "DELETE | RECALL [RECORD n | ALL | FOR expr]   PACK",
     "REPLACE field WITH expr [FOR expr]",
+    "UPDATE ON key FROM alias REPLACE field WITH expr [, ...]",
     "INDEX ON expr TO file   USE table INDEX file   SET INDEX TO [file]",
     "SEEK expr   FIND literal   ? FOUND()   MODIFY COMMAND file   DO file",
     "SET FILTER TO [expr]   SUM [exprs] [TO vars]   AVERAGE [exprs] [TO vars]",
     "COPY TO file   APPEND FROM file   SORT TO file ON field   ZAP",
+    "COPY STRUCTURE TO file [FIELDS field, ...]",
     "STORE expr TO vars   WAIT [prompt] [TO var]   ACCEPT | INPUT [prompt] TO var",
     "SELECT n | A..J | alias   ? ALIAS()   ASSIST (F2)",
     "SET RELATION TO [expr INTO alias]   CREATE | MODIFY REPORT name",
     "REPORT FORM name [HEADING text] [FOR expr] [PLAIN] [NOEJECT] [TO FILE file]",
+    "CREATE | MODIFY LABEL name   LABEL FORM name [scope] [FOR expr]",
+    "  [WHILE expr] [SAMPLE] [TO FILE file]",
     "DIR   CLEAR   HELP   QUIT",
 ];
 
@@ -102,11 +108,14 @@ pub struct Session {
     pending_input: Option<input::Pending>,
     assist: Option<Assist>,
     fullscreen: Option<FullScreen>,
-    report_output: Option<report::Output>,
+    print_output: Option<report::Output>,
+    label_sample: Option<label::Sample>,
     programs: Vec<program::Program>,
     program_steps: usize,
     hide_deleted: bool,
     heading: bool,
+    exact: bool,
+    safety: bool,
     screen: Screen,
     editor: Editor,
     finished: bool,
@@ -136,11 +145,14 @@ impl Session {
             pending_input: None,
             assist: None,
             fullscreen: None,
-            report_output: None,
+            print_output: None,
+            label_sample: None,
             programs: Vec::new(),
             program_steps: 0,
             hide_deleted: false,
             heading: true,
+            exact: matches!(profile, Profile::Dbase2),
+            safety: true,
             screen,
             editor: Editor::default(),
             finished: false,
@@ -166,7 +178,12 @@ impl Session {
         self.fullscreen
             .as_ref()
             .map(|screen| &screen.buffer)
-            .or_else(|| self.report_output.as_ref().map(|report| &report.buffer))
+            .or_else(|| {
+                self.label_sample
+                    .as_ref()
+                    .map(|sample| &sample.preview.buffer)
+            })
+            .or_else(|| self.print_output.as_ref().map(|output| &output.buffer))
             .or_else(|| self.assist.as_ref().map(|menu| &menu.buffer))
             .unwrap_or(&self.screen.buffer)
     }
@@ -190,9 +207,13 @@ impl Session {
                     }
                 },
             }
-        } else if let Some(report) = &mut self.report_output {
-            if report.key(key) {
-                self.report_output = None;
+        } else if let Some(sample) = self.label_sample.take() {
+            if let Err(error) = self.label_sample_key(sample, key) {
+                self.screen.line(&error);
+            }
+        } else if let Some(output) = &mut self.print_output {
+            if output.key(key) {
+                self.print_output = None;
             }
         } else if let Some(menu) = &mut self.assist {
             match menu.key(key) {
@@ -223,14 +244,15 @@ impl Session {
 
     fn finish(&mut self) {
         self.assist = None;
-        self.report_output = None;
+        self.print_output = None;
+        self.label_sample = None;
         self.pending_input = None;
         self.finished = true;
         self.screen.buffer.set_cursor_visible(false);
     }
 
     fn refresh_prompt(&mut self) {
-        if self.report_output.is_some() {
+        if self.print_output.is_some() || self.label_sample.is_some() {
             return;
         }
         if let Some(screen) = &mut self.fullscreen {
@@ -290,6 +312,8 @@ impl Session {
             Command::Create(name) => self.create(name)?,
             Command::EditReport { name, create } => self.edit_report(name, create)?,
             Command::Report(form) => self.run_report(form)?,
+            Command::EditLabel { name, create } => self.edit_label(name, create)?,
+            Command::Label(form) => self.run_label(form)?,
             Command::Append { blank: true } => self.append_blank()?,
             Command::Append { blank: false } => self.open_records(RecordMode::Append, None)?,
             Command::Edit(number) => self.open_records(RecordMode::Edit, number)?,
@@ -304,6 +328,11 @@ impl Session {
                 value,
                 filter,
             } => self.replace(field, value, filter)?,
+            Command::Update {
+                key,
+                alias,
+                replacements,
+            } => self.update(key, alias, replacements)?,
             Command::Pack => self.pack()?,
             Command::Zap => self.zap()?,
             Command::SetFilter(source) => self.set_filter(source)?,
@@ -314,6 +343,7 @@ impl Session {
                 scan,
                 format,
             } => self.copy_to(file, fields, scan, format)?,
+            Command::CopyStructure { file, fields } => self.copy_structure(file, fields)?,
             Command::AppendFrom {
                 file,
                 filter,
@@ -357,6 +387,8 @@ impl Session {
             Command::Navigate(movement) => self.navigate(movement)?,
             Command::SetStatus(enabled) => self.screen.set_status(enabled),
             Command::SetHeading(enabled) => self.heading = enabled,
+            Command::SetExact(enabled) => self.exact = enabled,
+            Command::SetSafety(enabled) => self.safety = enabled,
             Command::List {
                 scope,
                 off,
@@ -514,7 +546,8 @@ impl Session {
         while !self.finished
             && self.fullscreen.is_none()
             && self.pending_input.is_none()
-            && self.report_output.is_none()
+            && self.print_output.is_none()
+            && self.label_sample.is_none()
             && self.assist.is_none()
         {
             let Some(frame) = self.programs.last_mut() else {
@@ -569,7 +602,13 @@ impl Session {
         columns: Option<&str>,
         filter: Option<&str>,
     ) -> Result<(), &'static str> {
-        let work = WorkAreas::new(&self.areas, self.selected, &self.variables, &self.directory);
+        let work = WorkAreas::new(
+            &self.areas,
+            self.selected,
+            &self.variables,
+            &self.directory,
+            self.exact,
+        );
         let area = &work.open().ok_or(NO_TABLE)?.area;
         let table = area.table();
         let columns = columns
@@ -699,6 +738,12 @@ impl Session {
             "SET STATUS: {}",
             on_off(self.screen.status_enabled())
         ));
+        if matches!(self.profile, Profile::Dbase3) {
+            self.screen
+                .line(&format!("SET EXACT: {}", on_off(self.exact)));
+            self.screen
+                .line(&format!("SET SAFETY: {}", on_off(self.safety)));
+        }
     }
 
     fn place_locate(&mut self, record: Option<usize>) -> Result<(), String> {
@@ -761,7 +806,13 @@ impl Session {
     }
 
     fn work_in(&self, selected: usize) -> WorkAreas<'_> {
-        WorkAreas::new(&self.areas, selected, &self.variables, &self.directory)
+        WorkAreas::new(
+            &self.areas,
+            selected,
+            &self.variables,
+            &self.directory,
+            self.exact,
+        )
     }
 
     fn dir(&mut self) -> Result<(), String> {
@@ -819,6 +870,7 @@ struct WorkAreas<'a> {
     positions: [Option<Position>; WORK_AREA_COUNT],
     variables: &'a HashMap<String, Arc<Value>>,
     directory: &'a Path,
+    exact: bool,
 }
 
 impl<'a> WorkAreas<'a> {
@@ -827,6 +879,7 @@ impl<'a> WorkAreas<'a> {
         selected: usize,
         variables: &'a HashMap<String, Arc<Value>>,
         directory: &'a Path,
+        exact: bool,
     ) -> Self {
         Self {
             areas,
@@ -834,6 +887,7 @@ impl<'a> WorkAreas<'a> {
             positions: [None; WORK_AREA_COUNT],
             variables,
             directory,
+            exact,
         }
     }
 

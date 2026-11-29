@@ -107,6 +107,25 @@ impl Expression {
         Self::parse_with_fields(source, None).map(|_| ())
     }
 
+    pub(super) fn comma_prefix(source: &str) -> Result<(&str, Option<&str>), &'static str> {
+        let mut lexer = Lexer(source, source.len());
+        let mut depth = 0usize;
+        while let Some(token) = lexer.next()? {
+            match token {
+                Token::Open => depth += 1,
+                Token::Close => depth = depth.saturating_sub(1),
+                Token::Comma(end) if depth == 0 => {
+                    let expression = source[..end].trim_end();
+                    Self::validate_syntax(expression)?;
+                    return Ok((expression, Some(lexer.0.trim_start())));
+                }
+                _ => {}
+            }
+        }
+        Self::validate_syntax(source)?;
+        Ok((source, None))
+    }
+
     fn parse_with_fields(source: &str, fields: Option<&[Field]>) -> Result<Self, &'static str> {
         let mut parser = Parser::new(source, fields)?;
         let expression = parser.expression(0)?;
@@ -172,7 +191,11 @@ impl Expression {
                     Binary::Or => {
                         Value::Logical(left.logical()? || right.evaluate(context)?.logical()?)
                     }
-                    _ => operator.evaluate(left, right.evaluate(context)?)?,
+                    _ => operator.evaluate(
+                        left,
+                        right.evaluate(context)?,
+                        context.work.is_none_or(|work| work.exact),
+                    )?,
                 }
             }
         })
@@ -280,7 +303,7 @@ impl Binary {
         }
     }
 
-    fn evaluate(self, left: Value, right: Value) -> Result<Value, &'static str> {
+    fn evaluate(self, left: Value, right: Value, exact: bool) -> Result<Value, &'static str> {
         if let (Self::Add, Value::Text(left), Value::Text(right)) = (self, &left, &right) {
             if left.len().saturating_add(right.len()) > MAX_FILE_BYTES {
                 return Err("Text expression exceeds 64 MiB");
@@ -304,6 +327,12 @@ impl Binary {
             Self::Or | Self::And => unreachable!("logical operators short circuit"),
             _ => {
                 let order = match (left, right) {
+                    (Value::Text(left), Value::Text(right))
+                        if !exact && left.starts_with(&right) =>
+                    {
+                        Ordering::Equal
+                    }
+                    (Value::Text(left), Value::Text(right)) if !exact => left.cmp(&right),
                     (Value::Text(left), Value::Text(right)) => {
                         left.trim_end_matches(' ').cmp(right.trim_end_matches(' '))
                     }
