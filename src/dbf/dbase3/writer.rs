@@ -1,10 +1,16 @@
 //! Byte-preserving edits for fixed-width DBF records.
 
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use heritage_dos_console::{CodePage, encode_char};
 
-use super::{DESCRIPTOR_WIDTH, Field, FieldType, HEADER_WIDTH, MAX_FIELDS, MAX_FILE_BYTES, Table};
+use crate::dbf::{dbase2, dbt};
+
+use super::{
+    DESCRIPTOR_WIDTH, Field, FieldType, HEADER_WIDTH, MAX_FIELDS, MAX_FILE_BYTES, MemoFile, Table,
+};
 
 pub(crate) struct FieldSpec {
     pub name: String,
@@ -13,20 +19,28 @@ pub(crate) struct FieldSpec {
     pub decimals: u8,
 }
 
+impl FieldSpec {
+    pub(crate) fn disk_name(&self, index: usize) -> Result<String, String> {
+        let name = self.name.trim().to_ascii_uppercase();
+        if !(1..=10).contains(&name.len()) || name.as_bytes().contains(&0) {
+            return Err(format!("Invalid name for field {}", index + 1));
+        }
+        Ok(name)
+    }
+}
+
 pub(crate) fn create(fields: &[FieldSpec]) -> Result<Table<'static>, String> {
     if !(1..=MAX_FIELDS).contains(&fields.len()) {
         return Err("Enter between 1 and 128 fields".into());
     }
     let header_width = HEADER_WIDTH + DESCRIPTOR_WIDTH * fields.len() + 1;
     let mut bytes = vec![0; header_width];
-    bytes[0] = 0x03;
+    let has_memos = fields.iter().any(|field| field.kind == FieldType::Memo);
+    bytes[0] = if has_memos { 0x83 } else { 0x03 };
     bytes[8..10].copy_from_slice(&(header_width as u16).to_le_bytes());
     let mut record_width = 1u16;
     for (index, field) in fields.iter().enumerate() {
-        let name = field.name.trim().to_ascii_uppercase();
-        if !(1..=10).contains(&name.len()) || name.as_bytes().contains(&0) {
-            return Err(format!("Invalid name for field {}", index + 1));
-        }
+        let name = field.disk_name(index)?;
         let offset = HEADER_WIDTH + index * DESCRIPTOR_WIDTH;
         let descriptor = &mut bytes[offset..offset + DESCRIPTOR_WIDTH];
         descriptor[..name.len()].copy_from_slice(name.as_bytes());
@@ -38,7 +52,14 @@ pub(crate) fn create(fields: &[FieldSpec]) -> Result<Table<'static>, String> {
     }
     bytes[10..12].copy_from_slice(&record_width.to_le_bytes());
     bytes[header_width - 1] = 0x0D;
-    finish(bytes, 0)
+    let table = finish(bytes, 0)?;
+    if has_memos {
+        table
+            .with_memos(dbt::empty())
+            .map_err(|error| error.to_string())
+    } else {
+        Ok(table)
+    }
 }
 
 pub(crate) struct Edit {
@@ -46,6 +67,8 @@ pub(crate) struct Edit {
     count: usize,
     width: usize,
     header: usize,
+    memos: Option<Arc<MemoFile>>,
+    memo_bytes: Option<Vec<u8>>,
 }
 
 impl Edit {
@@ -55,12 +78,17 @@ impl Edit {
             count: table.record_count,
             width: table.record_width,
             header: table.record_range.start,
+            memos: table.memos.clone(),
+            memo_bytes: None,
         }
     }
 
     pub fn append(&mut self) -> Result<usize, &'static str> {
         if self.bytes.len() + self.width >= MAX_FILE_BYTES {
             return Err("DBF limit exceeded: 64 MiB");
+        }
+        if self.bytes[0] == dbase2::MARKER && self.count == usize::from(u16::MAX) {
+            return Err("dBASE II supports at most 65535 records");
         }
         self.bytes.resize(self.bytes.len() + self.width, b' ');
         self.count += 1;
@@ -72,11 +100,35 @@ impl Edit {
         self.bytes[record + field.span.start..record + field.span.end].copy_from_slice(value);
     }
 
+    pub fn write_field(
+        &mut self,
+        number: usize,
+        field: &Field,
+        input: &str,
+    ) -> Result<(), &'static str> {
+        if field.kind() == FieldType::Memo {
+            let text = encode_memo(input)?;
+            let memos = self.memos.as_ref().ok_or("DBT memo file is missing")?;
+            let pointer = if text.is_empty() {
+                [b' '; 10]
+            } else {
+                let bytes = self
+                    .memo_bytes
+                    .get_or_insert_with(|| memos.bytes().to_vec());
+                dbt::append(bytes, &text)?
+            };
+            self.field(number, field, &pointer);
+        } else {
+            self.field(number, field, &format_field(field, input)?);
+        }
+        Ok(())
+    }
+
     pub fn mark(&mut self, number: usize, deleted: bool) {
         self.bytes[self.header + (number - 1) * self.width] = if deleted { b'*' } else { b' ' };
     }
 
-    pub fn pack(&mut self) {
+    pub fn pack(&mut self, fields: &[Field]) -> Result<(), String> {
         let mut output = self.header;
         for input in (self.header..self.bytes.len()).step_by(self.width) {
             if self.bytes[input] == b' ' {
@@ -86,21 +138,55 @@ impl Edit {
         }
         self.bytes.truncate(output);
         self.count = (output - self.header) / self.width;
+        if let Some(memos) = &self.memos {
+            let fields: Vec<_> = fields
+                .iter()
+                .filter(|field| field.kind() == FieldType::Memo)
+                .collect();
+            let mut compacted = dbt::empty();
+            let mut moved = HashMap::new();
+            for record in self.bytes[self.header..].chunks_exact_mut(self.width) {
+                for field in &fields {
+                    let pointer = &mut record[field.span.clone()];
+                    let block = dbt::block_number(pointer).map_err(|error| error.to_string())?;
+                    let updated = match moved.entry(block) {
+                        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            let text = memos.content(pointer).map_err(|error| error.to_string())?;
+                            entry.insert(dbt::append(&mut compacted, text)?)
+                        }
+                    };
+                    pointer.copy_from_slice(updated);
+                }
+            }
+            self.memo_bytes = Some(compacted);
+        }
+        Ok(())
     }
 
     pub fn finish(self) -> Result<Table<'static>, String> {
-        finish(self.bytes, self.count)
+        let table = finish(self.bytes, self.count)?;
+        if let Some(bytes) = self.memo_bytes {
+            table.with_memos(bytes)
+        } else {
+            table.attach_memos(self.memos)
+        }
+        .map_err(|error| error.to_string())
     }
 }
 
 fn finish(mut bytes: Vec<u8>, count: usize) -> Result<Table<'static>, String> {
-    bytes[1..4].copy_from_slice(&today());
+    let date = today();
+    if bytes[0] == dbase2::MARKER {
+        return dbase2::finish(bytes, count, date);
+    }
+    bytes[1..4].copy_from_slice(&date);
     bytes[4..8].copy_from_slice(&(count as u32).to_le_bytes());
     bytes.push(0x1A);
     Table::parse_owned(bytes).map_err(|error| error.to_string())
 }
 
-fn today() -> [u8; 3] {
+pub(crate) fn today() -> [u8; 3] {
     let days = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -130,10 +216,27 @@ pub(crate) fn encode(text: &str) -> Result<Vec<u8>, &'static str> {
         .collect()
 }
 
+fn encode_memo(text: &str) -> Result<Vec<u8>, &'static str> {
+    let mut bytes = Vec::with_capacity(text.len());
+    for ch in text.chars() {
+        let byte = match ch {
+            '\r' => b'\r',
+            '\n' => b'\n',
+            '\t' => b'\t',
+            _ => encode_char(CodePage::Cp437, ch)
+                .filter(|&byte| !ch.is_control() && byte != 0x1A)
+                .ok_or("Text contains a character outside CP437 memo text")?,
+        };
+        bytes.push(byte);
+    }
+    Ok(bytes)
+}
+
 pub(crate) fn format_field(field: &Field, input: &str) -> Result<Vec<u8>, &'static str> {
     let trimmed = input.trim_ascii();
     let value = match field.kind() {
         FieldType::Character => encode(input)?,
+        FieldType::Memo => return Err("Memo values require a DBT"),
         _ if trimmed.is_empty() => Vec::new(),
         FieldType::Numeric => decimal(trimmed, usize::from(field.decimals()))?,
         FieldType::Logical => match trimmed.to_ascii_uppercase().as_str() {

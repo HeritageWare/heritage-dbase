@@ -5,6 +5,8 @@ use crate::runtime::dbase3::{Command as Navigation, Error as NavigationError};
 pub(super) const SYNTAX: &str = "Syntax error";
 
 pub(super) enum Command<'a> {
+    Select(&'a str),
+    Assist,
     Use(Option<(&'a str, Option<&'a str>)>),
     Create(&'a str),
     Append {
@@ -37,10 +39,11 @@ pub(super) enum Command<'a> {
     List {
         scope: Scope,
         off: bool,
+        columns: Option<&'a str>,
         filter: Option<&'a str>,
     },
     Structure,
-    Status,
+    Status(Option<&'a str>),
     Locate(&'a str),
     Continue,
     Count(Option<&'a str>),
@@ -68,6 +71,8 @@ impl<'a> Command<'a> {
 
         let (command, rest) = word(line);
         match command.to_ascii_uppercase().as_str() {
+            "SELECT" | "SELE" => Ok(Self::Select(required_filename(rest)?)),
+            "ASSIST" | "ASSI" => no_operands(rest, Self::Assist),
             "USE" => Ok(Self::Use(use_operands(rest)?)),
             "CREATE" | "CREA" => Ok(Self::Create(required_filename(rest)?)),
             "APPEND" | "APPE" if rest.eq_ignore_ascii_case("BLANK") => {
@@ -111,6 +116,20 @@ impl<'a> Command<'a> {
             "QUIT" => no_operands(rest, Self::Quit),
             _ => Err("Unrecognized command".to_owned()),
         }
+    }
+    pub(super) fn requires_dbase3(&self) -> bool {
+        matches!(
+            self,
+            Self::Assist
+                | Self::Select(_)
+                | Self::Status(Some(_))
+                | Self::Use(Some((_, Some(_))))
+                | Self::Index { .. }
+                | Self::SetIndex(_)
+                | Self::Seek(_)
+                | Self::Modify(_)
+                | Self::Do(_)
+        )
     }
 }
 
@@ -287,41 +306,55 @@ fn list(input: &str) -> Result<Command<'_>, &'static str> {
     if matches!(first.to_ascii_uppercase().as_str(), "STRUCTURE" | "STRU") && rest.is_empty() {
         return Ok(Command::Structure);
     }
-    let off = first.eq_ignore_ascii_case("OFF");
-    Ok(Command::List {
-        scope: Scope::All,
-        off,
-        filter: filter(if off { rest } else { input })?,
-    })
+    listing(Scope::All, input)
 }
 
 fn display(input: &str) -> Result<Command<'_>, &'static str> {
     let (first, rest) = word(input);
-    let (scope, off) = match first.to_ascii_uppercase().as_str() {
+    let (scope, tail) = match first.to_ascii_uppercase().as_str() {
         "STRUCTURE" | "STRU" if rest.is_empty() => return Ok(Command::Structure),
-        "STATUS" | "STAT" if rest.is_empty() => return Ok(Command::Status),
-        "" | "OFF" => (Scope::Current, input),
+        "STATUS" | "STAT" => return Ok(Command::Status(filename(rest)?)),
         "ALL" => (Scope::All, rest),
         "NEXT" | "RECORD" | "RECO" => {
-            let (number, off) = word(rest);
+            let (number, tail) = word(rest);
             let number = number.parse().map_err(|_| SYNTAX)?;
             let scope = if first.eq_ignore_ascii_case("NEXT") {
                 Scope::Next(number)
             } else {
                 Scope::Record(number)
             };
-            (scope, off)
+            (scope, tail)
         }
-        _ => return Err(SYNTAX),
+        _ => (Scope::Current, input),
     };
+    listing(scope, tail)
+}
 
-    if !off.is_empty() && !off.eq_ignore_ascii_case("OFF") {
+fn listing(scope: Scope, input: &str) -> Result<Command<'_>, &'static str> {
+    let (first, tail) = word(input);
+    let (columns, filter) = if first.eq_ignore_ascii_case("FOR") {
+        ("", Some(tail))
+    } else {
+        split_keyword(input, "FOR").map_or((input, None), |(columns, predicate)| {
+            (columns, Some(predicate))
+        })
+    };
+    if filter == Some("") {
         return Err(SYNTAX);
     }
+    let (first, tail) = word(columns);
+    let (off, columns) = if first.eq_ignore_ascii_case("OFF") {
+        (true, tail)
+    } else if let Some((columns, "")) = split_keyword(columns, "OFF") {
+        (true, columns)
+    } else {
+        (false, columns)
+    };
     Ok(Command::List {
         scope,
-        off: !off.is_empty(),
-        filter: None,
+        off,
+        columns: (!columns.is_empty()).then_some(columns),
+        filter,
     })
 }
 

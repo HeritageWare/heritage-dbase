@@ -4,7 +4,8 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::dbf::dbase3::{Field, FieldType, MAX_FILE_BYTES, Table, writer};
+use crate::dbf::dbase2;
+use crate::dbf::dbase3::{FieldType, MAX_FILE_BYTES, Record, Table, writer};
 use crate::read_input;
 use crate::runtime::dbase3::{Command as Navigation, WorkArea};
 
@@ -13,7 +14,9 @@ use super::expression::{Expression, Value};
 use super::files::{self, StagedFile};
 use super::fullscreen::{self, FullScreen, RecordMode, Records};
 use super::index::Index;
-use super::{NO_TABLE, OpenTable, Session, matches_filter, record_context};
+use super::{
+    AreaState, NO_TABLE, OpenTable, Profile, Session, WorkAreas, area_number, matches_filter,
+};
 
 pub(super) struct ActiveIndex {
     path: PathBuf,
@@ -33,7 +36,13 @@ impl ActiveIndex {
 }
 
 impl OpenTable {
-    pub(super) fn new(path: PathBuf, table: Table<'static>, hide_deleted: bool) -> Self {
+    pub(super) fn new(
+        path: PathBuf,
+        dbf_path: PathBuf,
+        table: Table<'static>,
+        memo_path: Option<PathBuf>,
+        hide_deleted: bool,
+    ) -> Self {
         let alias = path
             .file_stem()
             .unwrap_or_default()
@@ -41,10 +50,19 @@ impl OpenTable {
             .to_ascii_uppercase();
         Self {
             path,
+            dbf_path,
             alias,
             area: WorkArea::from_owned(table, hide_deleted),
             index: None,
+            memo_path,
         }
+    }
+
+    fn current_path(&self) -> io::Result<&Path> {
+        if self.path.canonicalize()? != self.dbf_path {
+            return Err(io::Error::other("File changed since it was opened"));
+        }
+        Ok(&self.dbf_path)
     }
 
     pub(super) fn attach(&mut self, index: Option<ActiveIndex>) {
@@ -64,7 +82,7 @@ impl Session {
         let path = files::named_path(&self.directory, name, "dbf").map_err(io_error)?;
         ensure_new(&path).map_err(io_error)?;
         self.fullscreen = Some(FullScreen::new(fullscreen::Editor::Create(
-            fullscreen::Structure::new(path),
+            fullscreen::Structure::new(path, self.profile),
         )));
         Ok(())
     }
@@ -72,18 +90,23 @@ impl Session {
     pub(super) fn save_fullscreen(&mut self, editor: &fullscreen::Editor) -> Result<(), String> {
         match editor {
             fullscreen::Editor::Create(structure) => {
-                let table = writer::create(&structure.fields()?)?;
-                ensure_new(&structure.path).map_err(io_error)?;
-                StagedFile::new(&structure.path, table.bytes())
-                    .and_then(|file| file.create())
-                    .map_err(io_error)?;
-                self.table = Some(OpenTable::new(
-                    structure.path.clone(),
-                    table,
-                    self.hide_deleted,
-                ));
-                self.locate = None;
-                self.found = false;
+                let fields = structure.fields()?;
+                let table = match self.profile {
+                    Profile::Dbase2 => dbase2::create(&fields),
+                    Profile::Dbase3 => writer::create(&fields),
+                }?;
+                let (path, exists) = output_path(&structure.path, "dbf").map_err(io_error)?;
+                if exists {
+                    return Err("File already exists".into());
+                }
+                let mut open =
+                    OpenTable::new(structure.path.clone(), path, table, None, self.hide_deleted);
+                self.ensure_available(&open)?;
+                open.memo_path = create_table(&open.dbf_path, open.area.table())?;
+                self.areas[self.selected] = AreaState {
+                    table: Some(open),
+                    ..AreaState::default()
+                };
                 Ok(())
             }
             fullscreen::Editor::Records(records) => self.save_records(records),
@@ -144,7 +167,7 @@ impl Session {
     pub(super) fn append_blank(&mut self) -> Result<(), String> {
         let mut edit = writer::Edit::new(self.area()?.table());
         let number = edit.append()?;
-        self.commit(edit, Some(number))
+        self.commit(self.selected, edit, Some(number))
     }
 
     fn save_records(&mut self, records: &Records) -> Result<(), String> {
@@ -161,15 +184,14 @@ impl Session {
         for (&number, draft) in &records.drafts {
             for (index, text) in draft.fields() {
                 let field = &table.fields()[index];
-                let bytes = writer::format_field(field, &text)
+                edit.write_field(number, field, &text)
                     .map_err(|error| format!("Record {number}, {}: {error}", field.name()))?;
-                edit.field(number, field, &bytes);
             }
             if let Some(deleted) = draft.deleted {
                 edit.mark(number, deleted);
             }
         }
-        self.commit(edit, records.position)
+        self.commit(self.selected, edit, records.position)
     }
 
     pub(super) fn mark(
@@ -201,7 +223,7 @@ impl Session {
                     .ordered_records()
                     .filter(|record| record.deleted() != deleted)
                 {
-                    if matches_filter(filter.as_ref(), &record, table.record_count(), self.found)? {
+                    if matches_filter(filter.as_ref(), &self.work().record_context(&record))? {
                         edit.get_or_insert_with(|| writer::Edit::new(table))
                             .mark(record.number(), deleted);
                     }
@@ -211,7 +233,7 @@ impl Session {
         }
         let recno = area.cursor().recno;
         if let Some(edit) = edit {
-            self.commit(edit, Some(recno))?;
+            self.commit(self.selected, edit, Some(recno))?;
         }
         Ok(())
     }
@@ -222,7 +244,13 @@ impl Session {
         source: &str,
         filter: Option<&str>,
     ) -> Result<(), String> {
-        let area = self.area()?;
+        let (selected, name) = if let Some((alias, name)) = name.split_once("->") {
+            (area_number(&self.areas, alias)?, name)
+        } else {
+            (self.selected, name)
+        };
+        let work = WorkAreas::new(&self.areas, selected);
+        let area = &work.open().ok_or(NO_TABLE)?.area;
         let table = area.table();
         let field = table
             .fields()
@@ -235,73 +263,87 @@ impl Session {
             .transpose()?;
         let mut edit = None;
         let cursor = area.cursor();
-        if let Some(filter) = &filter {
+        let mut replace = |record: &Record<'_>| -> Result<(), &'static str> {
+            let context = work.record_context(record);
+            if matches_filter(filter.as_ref(), &context)? {
+                let text = replacement(field.kind(), value.evaluate(&context)?)?;
+                edit.get_or_insert_with(|| writer::Edit::new(table))
+                    .write_field(record.number(), field, &text)?;
+            }
+            Ok(())
+        };
+        if filter.is_some() {
             for record in area
                 .ordered_records()
                 .filter(|record| area.is_visible(record))
             {
-                if matches_filter(Some(filter), &record, table.record_count(), self.found)? {
-                    let context = record_context(&record, table.record_count(), self.found);
-                    let bytes = replacement(field, value.evaluate(&context)?)?;
-                    edit.get_or_insert_with(|| writer::Edit::new(table)).field(
-                        record.number(),
-                        field,
-                        &bytes,
-                    );
-                }
+                replace(&record)?;
             }
         } else {
-            let record = area.current().ok_or("End of file encountered")?;
-            let bytes = replacement(
-                field,
-                value.evaluate(&record_context(&record, table.record_count(), self.found))?,
-            )?;
-            edit.get_or_insert_with(|| writer::Edit::new(table)).field(
-                record.number(),
-                field,
-                &bytes,
-            );
+            replace(&area.current().ok_or("End of file encountered")?)?;
         }
         if let Some(edit) = edit {
-            self.commit(edit, Some(cursor.recno))?;
+            self.commit(selected, edit, Some(cursor.recno))?;
         }
         Ok(())
     }
 
     pub(super) fn pack(&mut self) -> Result<(), String> {
-        let mut edit = writer::Edit::new(self.area()?.table());
-        edit.pack();
-        self.commit(edit, None)
+        let table = self.area()?.table();
+        let mut edit = writer::Edit::new(table);
+        edit.pack(table.fields())?;
+        self.commit(self.selected, edit, None)
     }
 
-    fn commit(&mut self, edit: writer::Edit, position: Option<usize>) -> Result<(), String> {
-        let open = self.table.as_mut().ok_or(NO_TABLE)?;
+    fn commit(
+        &mut self,
+        selected: usize,
+        edit: writer::Edit,
+        position: Option<usize>,
+    ) -> Result<(), String> {
+        let state = &mut self.areas[selected];
+        let open = state.table.as_mut().ok_or(NO_TABLE)?;
         let new_table = edit.finish()?;
-        let dbf_path = fs::canonicalize(&open.path).map_err(io_error)?;
-        let _dbf_lock = lock_snapshot(&dbf_path, open.area.table().bytes(), MAX_FILE_BYTES)
-            .map_err(io_error)?;
-        let dbf = StagedFile::new(&dbf_path, new_table.bytes()).map_err(io_error)?;
-        let new_index = if let Some(active) = &open.index {
-            let _index_lock = lock_snapshot(&active.path, &active.index.bytes, MAX_FILE_BYTES)
-                .map_err(|error| format!("Cannot update NDX: {error}"))?;
-            let rebuilt = active.index.rebuild(&new_table)?;
-            let ndx = StagedFile::new(&active.path, &rebuilt.bytes).map_err(io_error)?;
-            let backup = StagedFile::new(&active.path, &active.index.bytes).map_err(io_error)?;
-            ndx.replace().map_err(io_error)?;
-            if let Err(error) = dbf.replace() {
-                backup
-                    .replace()
-                    .map_err(|rollback| format!("{error}. Cannot restore NDX: {rollback}"))?;
-                return Err(io_error(error));
+        let dbf_path = open.current_path().map_err(io_error)?;
+        let _dbf_lock =
+            lock_snapshot(dbf_path, open.area.table().bytes(), MAX_FILE_BYTES).map_err(io_error)?;
+        let dbf = StagedFile::new(dbf_path, new_table.bytes()).map_err(io_error)?;
+
+        let mut sidecars = Vec::new();
+        let _memo_lock = if let Some(path) = &open.memo_path {
+            if memo_path(dbf_path).map_err(io_error)? != *path {
+                return Err("Cannot update DBT: File changed since it was opened".into());
             }
-            Some(ActiveIndex {
-                path: active.path.clone(),
-                index: rebuilt,
-            })
+            let original = open.area.table().memo_bytes().expect("open DBT snapshot");
+            let updated = new_table.memo_bytes().expect("updated DBT snapshot");
+            let lock = lock_snapshot(path, original, MAX_FILE_BYTES)
+                .map_err(|error| format!("Cannot update DBT: {error}"))?;
+            if original != updated {
+                sidecars.push(SidecarUpdate::stage(path, original, updated).map_err(io_error)?);
+            }
+            Some(lock)
         } else {
-            dbf.replace().map_err(io_error)?;
             None
         };
+        let (new_index, _index_lock) = if let Some(active) = &open.index {
+            let lock = lock_snapshot(&active.path, &active.index.bytes, MAX_FILE_BYTES)
+                .map_err(|error| format!("Cannot update NDX: {error}"))?;
+            let rebuilt = active.index.rebuild(&new_table)?;
+            sidecars.push(
+                SidecarUpdate::stage(&active.path, &active.index.bytes, &rebuilt.bytes)
+                    .map_err(io_error)?,
+            );
+            (
+                Some(ActiveIndex {
+                    path: active.path.clone(),
+                    index: rebuilt,
+                }),
+                Some(lock),
+            )
+        } else {
+            (None, None)
+        };
+        publish_update(&dbf, &sidecars)?;
         let packed = position.is_none();
         open.area = WorkArea::from_owned(new_table, self.hide_deleted);
         open.attach(new_index);
@@ -315,17 +357,17 @@ impl Session {
             }
         }
         if packed {
-            self.locate = None;
-            self.found = false;
+            state.locate = None;
+            state.found = false;
         }
         Ok(())
     }
 
     pub(super) fn create_index(&mut self, expression: &str, name: &str) -> Result<(), String> {
-        let open = self.table.as_mut().ok_or(NO_TABLE)?;
-        let dbf_path = fs::canonicalize(&open.path).map_err(io_error)?;
-        let _lock = lock_snapshot(&dbf_path, open.area.table().bytes(), MAX_FILE_BYTES)
-            .map_err(io_error)?;
+        let open = self.areas[self.selected].table.as_mut().ok_or(NO_TABLE)?;
+        let dbf_path = open.current_path().map_err(io_error)?;
+        let _lock =
+            lock_snapshot(dbf_path, open.area.table().bytes(), MAX_FILE_BYTES).map_err(io_error)?;
         let target = files::named_path(&self.directory, name, "ndx").map_err(io_error)?;
         let (path, exists) = output_path(&target, "ndx").map_err(io_error)?;
         if path == dbf_path {
@@ -334,7 +376,7 @@ impl Session {
         let index = Index::build(open.area.table(), expression)?;
         let staged = StagedFile::new(&path, &index.bytes).map_err(io_error)?;
         if exists {
-            let _index_lock = lock_file(&path).map_err(io_error)?;
+            let _index_lock = lock_file(&path, File::try_lock).map_err(io_error)?;
             staged.replace().map_err(io_error)?;
         } else {
             staged.create().map_err(io_error)?;
@@ -345,7 +387,7 @@ impl Session {
     }
 
     pub(super) fn set_index(&mut self, name: Option<&str>) -> Result<(), String> {
-        let open = self.table.as_mut().ok_or(NO_TABLE)?;
+        let open = self.areas[self.selected].table.as_mut().ok_or(NO_TABLE)?;
         let index = name
             .map(|name| ActiveIndex::read(&self.directory, name, open.area.table()))
             .transpose()?;
@@ -355,7 +397,7 @@ impl Session {
     }
 
     pub(super) fn seek(&mut self, source: &str) -> Result<(), String> {
-        let open = self.table.as_ref().ok_or(NO_TABLE)?;
+        let open = self.areas[self.selected].table.as_ref().ok_or(NO_TABLE)?;
         let active = open.index.as_ref().ok_or("No index in use")?;
         let value = self.evaluate(source)?;
         let found = active.index.seek(value, |number| {
@@ -384,19 +426,87 @@ impl Session {
     }
 }
 
-fn replacement(field: &Field, value: Value) -> Result<Vec<u8>, &'static str> {
-    match (field.kind(), value) {
-        (FieldType::Character | FieldType::Date, Value::Text(text)) => {
-            writer::format_field(field, &text)
-        }
-        (FieldType::Numeric, Value::Number(value)) => {
-            writer::format_field(field, &value.to_string())
-        }
-        (FieldType::Logical, Value::Logical(value)) => {
-            writer::format_field(field, if value { "T" } else { "F" })
-        }
+fn replacement(kind: FieldType, value: Value) -> Result<String, &'static str> {
+    match (kind, value) {
+        (FieldType::Character | FieldType::Date | FieldType::Memo, Value::Text(text)) => Ok(text),
+        (FieldType::Numeric, Value::Number(value)) => Ok(value.to_string()),
+        (FieldType::Logical, Value::Logical(value)) => Ok(if value { "T" } else { "F" }.to_owned()),
         _ => Err("Data type mismatch"),
     }
+}
+
+pub(super) fn read_memos(
+    path: &Path,
+    table: Table<'static>,
+) -> Result<(PathBuf, Table<'static>), String> {
+    let _lock = lock_file(path, File::try_lock_shared).map_err(io_error)?;
+    check_snapshot(path, table.bytes(), MAX_FILE_BYTES).map_err(io_error)?;
+    let memo_path = memo_path(path).map_err(|error| format!("Cannot open DBT: {error}"))?;
+    let bytes = read_input(&memo_path, MAX_FILE_BYTES).map_err(io_error)?;
+    let table = table.with_memos(bytes).map_err(|error| error.to_string())?;
+    Ok((memo_path, table))
+}
+
+fn memo_path(dbf: &Path) -> io::Result<PathBuf> {
+    let memo = files::resolve(&dbf.with_extension("dbt"))?.canonicalize()?;
+    if memo == dbf {
+        return Err(io::Error::other("DBT memo file must differ from the DBF"));
+    }
+    Ok(memo)
+}
+
+fn create_table(path: &Path, table: &Table<'_>) -> Result<Option<PathBuf>, String> {
+    let dbf = StagedFile::new(path, table.bytes()).map_err(io_error)?;
+    let Some(bytes) = table.memo_bytes() else {
+        dbf.create().map_err(io_error)?;
+        return Ok(None);
+    };
+    let memo_path = path.with_extension("dbt");
+    ensure_new(&memo_path).map_err(io_error)?;
+    let dbt = StagedFile::new(&memo_path, bytes).map_err(io_error)?;
+    dbt.create().map_err(io_error)?;
+    if let Err(error) = dbf.create() {
+        fs::remove_file(&memo_path)
+            .map_err(|rollback| format!("{error}. Cannot remove staged DBT: {rollback}"))?;
+        return Err(io_error(error));
+    }
+    Ok(Some(memo_path))
+}
+
+struct SidecarUpdate {
+    pending: StagedFile,
+    backup: StagedFile,
+}
+
+impl SidecarUpdate {
+    fn stage(path: &Path, original: &[u8], updated: &[u8]) -> io::Result<Self> {
+        Ok(Self {
+            pending: StagedFile::new(path, updated)?,
+            backup: StagedFile::new(path, original)?,
+        })
+    }
+}
+
+fn publish_update(dbf: &StagedFile, sidecars: &[SidecarUpdate]) -> Result<(), String> {
+    let mut installed = 0;
+    let result = sidecars
+        .iter()
+        .try_for_each(|update| {
+            update.pending.replace()?;
+            installed += 1;
+            Ok(())
+        })
+        .and_then(|()| dbf.replace());
+    if let Err(error) = result {
+        let mut message = error.to_string();
+        for update in sidecars[..installed].iter().rev() {
+            if let Err(rollback) = update.backup.replace() {
+                message.push_str(&format!(". Cannot restore sidecar: {rollback}"));
+            }
+        }
+        return Err(message);
+    }
+    Ok(())
 }
 
 fn current_record(area: &WorkArea<'_, '_>, number: Option<usize>) -> Result<usize, &'static str> {
@@ -448,12 +558,15 @@ fn ensure_new(path: &Path) -> io::Result<()> {
     }
 }
 
-fn lock_file(path: &Path) -> io::Result<File> {
+fn lock_file(
+    path: &Path,
+    lock: impl FnOnce(&File) -> Result<(), std::fs::TryLockError>,
+) -> io::Result<File> {
     if !path.metadata()?.is_file() {
         return Err(io::Error::other("Destination must be a regular file"));
     }
     let file = File::open(path)?;
-    file.try_lock()?;
+    lock(&file)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -467,13 +580,49 @@ fn lock_file(path: &Path) -> io::Result<File> {
 }
 
 fn lock_snapshot(path: &Path, original: &[u8], max_bytes: usize) -> io::Result<File> {
-    let file = lock_file(path)?;
+    let file = lock_file(path, File::try_lock)?;
+    check_snapshot(path, original, max_bytes)?;
+    Ok(file)
+}
+
+fn check_snapshot(path: &Path, original: &[u8], max_bytes: usize) -> io::Result<()> {
     if read_input(path, max_bytes)? != original {
         return Err(io::Error::other("File changed since it was opened"));
     }
-    Ok(file)
+    Ok(())
 }
 
 fn io_error(error: io::Error) -> String {
     error.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restores_both_sidecars_when_the_dbf_replacement_fails() {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("sidecar-rollback-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let dbf_path = directory.join("table.dbf");
+        let memo_path = directory.join("table.dbt");
+        let index_path = directory.join("index.ndx");
+        fs::write(&memo_path, b"old memo").unwrap();
+        fs::write(&index_path, b"old index").unwrap();
+
+        let dbf = StagedFile::new(&dbf_path, b"new table").unwrap();
+        let sidecars = [
+            SidecarUpdate::stage(&memo_path, b"old memo", b"new memo").unwrap(),
+            SidecarUpdate::stage(&index_path, b"old index", b"new index").unwrap(),
+        ];
+        fs::create_dir(&dbf_path).unwrap();
+        assert!(publish_update(&dbf, &sidecars).is_err());
+        assert_eq!(fs::read(&memo_path).unwrap(), b"old memo");
+        assert_eq!(fs::read(&index_path).unwrap(), b"old index");
+
+        drop((dbf, sidecars));
+        fs::remove_dir_all(directory).unwrap();
+    }
 }

@@ -265,6 +265,7 @@ fn record_key(
             }),
             count,
             found: false,
+            work: None,
         })?,
         true,
     )

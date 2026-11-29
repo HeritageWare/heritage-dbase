@@ -57,14 +57,22 @@ impl Screen {
     }
 
     pub fn line(&mut self, text: &str) {
-        let bytes = encode_lossy(self.buffer.code_page(), text);
-        self.clear_line();
-        if bytes.is_empty() {
-            self.advance();
-        }
-        for line in bytes.chunks(COLS) {
-            self.buffer.write_bytes(self.row, 0, line, TEXT);
-            self.advance();
+        for text in text.split('\n') {
+            let text = text.strip_suffix('\r').unwrap_or(text);
+            let mut bytes = encode_lossy(self.buffer.code_page(), text);
+            for byte in &mut bytes {
+                if *byte == b'\t' {
+                    *byte = b' ';
+                }
+            }
+            self.clear_line();
+            if bytes.is_empty() {
+                self.advance();
+            }
+            for line in bytes.chunks(COLS) {
+                self.buffer.write_bytes(self.row, 0, line, TEXT);
+                self.advance();
+            }
         }
     }
 
@@ -74,14 +82,7 @@ impl Screen {
     }
 
     pub fn prompt(&mut self, editor: &Editor) {
-        let width = COLS - PROMPT.len();
-        let start = (editor.cursor + 1).saturating_sub(width);
-        let text: String = editor.text.iter().skip(start).take(width).collect();
-        self.clear_line();
-        self.buffer.write_str(self.row, 0, PROMPT, TEXT);
-        self.buffer.write_str(self.row, PROMPT.len(), &text, TEXT);
-        self.buffer
-            .set_cursor(self.row, PROMPT.len() + editor.cursor - start);
+        editor.draw(&mut self.buffer, self.row, PROMPT, TEXT);
     }
 
     fn clear_line(&mut self) {
@@ -110,6 +111,16 @@ pub(super) struct Editor {
 }
 
 impl Editor {
+    pub fn draw(&self, buffer: &mut ScreenBuffer, row: usize, prefix: &str, attr: Attr) {
+        let width = COLS - prefix.len();
+        let start = (self.cursor + 1).saturating_sub(width);
+        let text: String = self.text.iter().skip(start).take(width).collect();
+        buffer.clear_region(row, 0, row, COLS - 1, attr);
+        buffer.write_str(row, 0, prefix, attr);
+        buffer.write_str(row, prefix.len(), &text, attr);
+        buffer.set_cursor(row, prefix.len() + self.cursor - start);
+    }
+
     pub fn submit(&mut self) -> String {
         let command: String = self.text.drain(..).collect();
         self.cursor = 0;

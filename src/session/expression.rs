@@ -6,8 +6,10 @@ use std::iter::Peekable;
 
 use heritage_dos_console::{CodePage, decode_byte};
 
-use crate::dbf::dbase3::{Field, FieldType, Record};
+use crate::dbf::dbase3::{Field, FieldType, MAX_FILE_BYTES, Record};
 use crate::runtime::dbase3::Cursor;
+
+use super::WorkAreas;
 
 const SYNTAX: &str = "Syntax error";
 const TYPE: &str = "Data type mismatch";
@@ -59,6 +61,7 @@ pub(super) struct Context<'a, 'data> {
     pub cursor: Option<Cursor>,
     pub count: usize,
     pub found: bool,
+    pub work: Option<WorkAreas<'a>>,
 }
 
 #[derive(Debug, Clone)]
@@ -67,6 +70,7 @@ pub(super) enum Expression {
     Number(f64),
     Logical(bool),
     Field(usize, FieldType),
+    QualifiedField(String, String),
     Function(Function, Option<Box<Self>>),
     Not(Box<Self>),
     Signed { negate: bool, operand: Box<Self> },
@@ -75,23 +79,35 @@ pub(super) enum Expression {
 
 impl Expression {
     pub(super) fn parse(source: &str, fields: &[Field]) -> Result<Self, &'static str> {
-        let mut tokens = Vec::new();
-        let mut lexer = Lexer(source);
-        while let Some(token) = lexer.next()? {
-            if tokens.len() == MAX_EXPRESSION_TOKENS {
-                return Err("Expression is too long");
-            }
-            tokens.push(token);
-        }
-        let mut parser = Parser {
-            fields,
-            tokens: tokens.into_iter().peekable(),
-        };
+        let mut parser = Parser::new(source, fields)?;
         let expression = parser.expression(0)?;
         if parser.tokens.next().is_some() {
             return Err(SYNTAX);
         }
         Ok(expression)
+    }
+
+    pub(super) fn columns<'a>(
+        source: &'a str,
+        fields: &[Field],
+    ) -> Result<Vec<(&'a str, Self)>, &'static str> {
+        let mut parser = Parser::new(source, fields)?;
+        let mut columns = Vec::new();
+        let mut start = 0;
+        loop {
+            let expression = parser.expression(0)?;
+            match parser.tokens.next() {
+                Some(Token::Comma(end)) => {
+                    columns.push((source[start..end].trim(), expression));
+                    start = end + 1;
+                }
+                None => {
+                    columns.push((source[start..].trim(), expression));
+                    return Ok(columns);
+                }
+                _ => return Err(SYNTAX),
+            }
+        }
     }
 
     pub(super) fn evaluate(&self, context: &Context<'_, '_>) -> Result<Value, &'static str> {
@@ -101,9 +117,12 @@ impl Expression {
             Self::Logical(value) => Value::Logical(*value),
             Self::Field(index, kind) => {
                 let record = context.record.ok_or("End of file encountered")?;
-                let value = record.values().nth(*index).expect("bound field index");
-                field_value(*kind, value)?
+                field_value(*kind, record, *index)?
             }
+            Self::QualifiedField(alias, field) => context
+                .work
+                .ok_or("Alias not found")?
+                .qualified(alias, field, context.record)?,
             Self::Function(function, argument) => {
                 function.evaluate(argument.as_deref(), context)?
             }
@@ -128,9 +147,15 @@ impl Expression {
     }
 }
 
-fn field_value(kind: FieldType, bytes: &[u8]) -> Result<Value, &'static str> {
+pub(super) fn field_value(
+    kind: FieldType,
+    record: &Record<'_>,
+    index: usize,
+) -> Result<Value, &'static str> {
+    let bytes = record.values().nth(index).expect("bound field index");
     Ok(match kind {
         FieldType::Character | FieldType::Date => Value::Text(decode_field(bytes)),
+        FieldType::Memo => Value::Text(decode_memo(record.memo(index).unwrap_or_default())),
         FieldType::Numeric => {
             let text = str::from_utf8(bytes).map_err(|_| TYPE)?.trim_ascii();
             let number = if text.is_empty() {
@@ -142,6 +167,26 @@ fn field_value(kind: FieldType, bytes: &[u8]) -> Result<Value, &'static str> {
         }
         FieldType::Logical => Value::Logical(matches!(bytes[0], b'T' | b't' | b'Y' | b'y')),
     })
+}
+
+pub(super) fn display_field(record: &Record<'_>, index: usize, kind: FieldType) -> String {
+    if kind == FieldType::Memo {
+        return decode_memo(record.memo(index).unwrap_or_default());
+    }
+    decode_field(record.values().nth(index).expect("bound field index"))
+}
+
+pub(super) fn decode_memo(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|&byte| match byte {
+            b'\r' => '\r',
+            b'\n' => '\n',
+            b'\t' => '\t',
+            0 => ' ',
+            _ => decode_byte(CodePage::Cp437, byte),
+        })
+        .collect()
 }
 
 pub(super) fn decode_field(bytes: &[u8]) -> String {
@@ -162,6 +207,7 @@ pub(super) enum Function {
     Eof,
     Deleted,
     Found,
+    Alias,
     Trim,
     Upper,
     Lower,
@@ -176,6 +222,7 @@ impl Function {
             "EOF" => Ok(Self::Eof),
             "DELETED" => Ok(Self::Deleted),
             "FOUND" => Ok(Self::Found),
+            "ALIAS" => Ok(Self::Alias),
             "TRIM" => Ok(Self::Trim),
             "UPPER" => Ok(Self::Upper),
             "LOWER" => Ok(Self::Lower),
@@ -203,6 +250,11 @@ impl Function {
         }
         if matches!(self, Self::Found) {
             return Ok(Value::Logical(context.found));
+        }
+        if matches!(self, Self::Alias) {
+            return Ok(Value::Text(
+                context.work.map_or("", WorkAreas::alias).to_owned(),
+            ));
         }
         let cursor = context.cursor.ok_or("No database in use")?;
         Ok(match self {
@@ -250,6 +302,9 @@ impl Binary {
 
     fn evaluate(self, left: Value, right: Value) -> Result<Value, &'static str> {
         if let (Self::Add, Value::Text(left), Value::Text(right)) = (self, &left, &right) {
+            if left.len().saturating_add(right.len()) > MAX_FILE_BYTES {
+                return Err("Text expression exceeds 64 MiB");
+            }
             return Ok(Value::Text(format!("{left}{right}")));
         }
         match self {
@@ -306,13 +361,15 @@ enum Token<'a> {
     Number(f64),
     Logical(bool),
     Name(&'a str),
+    Arrow,
+    Comma(usize),
     Open,
     Close,
     Not,
     Operator(Binary),
 }
 
-struct Lexer<'a>(&'a str);
+struct Lexer<'a>(&'a str, usize);
 
 impl<'a> Lexer<'a> {
     fn next(&mut self) -> Result<Option<Token<'a>>, &'static str> {
@@ -338,6 +395,15 @@ impl<'a> Lexer<'a> {
                     .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
                     .count();
                 Token::Name(self.take(length))
+            }
+            '-' if self.0.starts_with("->") => {
+                self.take(2);
+                Token::Arrow
+            }
+            ',' => {
+                let offset = self.1 - self.0.len();
+                self.take(1);
+                Token::Comma(offset)
             }
             '(' | ')' => {
                 self.take(1);
@@ -431,7 +497,22 @@ struct Parser<'a, 'field> {
     tokens: Peekable<std::vec::IntoIter<Token<'a>>>,
 }
 
-impl Parser<'_, '_> {
+impl<'a, 'field> Parser<'a, 'field> {
+    fn new(source: &'a str, fields: &'field [Field]) -> Result<Self, &'static str> {
+        let mut tokens = Vec::new();
+        let mut lexer = Lexer(source, source.len());
+        while let Some(token) = lexer.next()? {
+            if tokens.len() == MAX_EXPRESSION_TOKENS {
+                return Err("Expression is too long");
+            }
+            tokens.push(token);
+        }
+        Ok(Self {
+            fields,
+            tokens: tokens.into_iter().peekable(),
+        })
+    }
+
     fn expression(&mut self, minimum: u8) -> Result<Expression, &'static str> {
         let mut left = match self.tokens.next().ok_or(SYNTAX)? {
             Token::Text(value) => Expression::Text(value),
@@ -463,6 +544,16 @@ impl Parser<'_, '_> {
     }
 
     fn name(&mut self, name: &str) -> Result<Expression, &'static str> {
+        if matches!(self.tokens.peek(), Some(Token::Arrow)) {
+            self.tokens.next();
+            let Some(Token::Name(field)) = self.tokens.next() else {
+                return Err(SYNTAX);
+            };
+            return Ok(Expression::QualifiedField(
+                name.to_owned(),
+                field.to_owned(),
+            ));
+        }
         if matches!(self.tokens.peek(), Some(Token::Open)) {
             self.tokens.next();
             let function = Function::parse(name)?;
@@ -502,6 +593,7 @@ mod tests {
                 cursor: None,
                 count: 0,
                 found: false,
+                work: None,
             })
             .map(|value| value.to_string())
     }

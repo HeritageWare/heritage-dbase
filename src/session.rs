@@ -1,5 +1,6 @@
-//! DOS dBASE III 1.00 dot-prompt profile.
+//! DOS dBASE II and dBASE III 1.00 dot-prompt sessions.
 
+mod assist;
 mod command;
 mod expression;
 mod files;
@@ -15,11 +16,13 @@ use std::path::{Path, PathBuf};
 
 use heritage_dos_console::{ConsoleBackend, KeyCode, KeyEvent, ScreenBuffer};
 
+use crate::dbf::dbase2;
 use crate::dbf::dbase3::{Field, FieldType, MAX_FILE_BYTES, Record, Table};
 use crate::read_input;
 use crate::runtime::dbase3::{Command as Navigation, Cursor, WorkArea};
+use assist::Assist;
 use command::{Command, Scope};
-use expression::{Context, Expression, Value, decode_field};
+use expression::{Context, Expression, Value, decode_field, display_field, field_value};
 use fullscreen::{Action, FullScreen, RecordMode};
 use program::Operation;
 use screen::{Editor, Screen};
@@ -37,22 +40,48 @@ const HELP: &[&str] = &[
     "REPLACE field WITH expr [FOR expr]",
     "INDEX ON expr TO file   USE table INDEX file   SET INDEX TO [file]",
     "SEEK expr   ? FOUND()   MODIFY COMMAND file   DO file",
+    "SELECT n | A..J | alias   ? ALIAS()   ASSIST (F2)",
     "DIR   CLEAR   HELP   QUIT",
+];
+
+const DBASE2_HELP: &[&str] = &[
+    "CREATE table   USE [table[.dbf]]   APPEND [BLANK]   EDIT [n]   BROWSE",
+    "LIST   DISPLAY   DISPLAY STRUCTURE   GO TOP | BOTTOM | n   SKIP [n]",
+    "DELETE   RECALL   PACK   ? expr   CLEAR   QUIT",
 ];
 
 struct OpenTable {
     path: PathBuf,
+    dbf_path: PathBuf,
     alias: String,
     area: WorkArea<'static, 'static>,
     index: Option<ActiveIndex>,
+    memo_path: Option<PathBuf>,
 }
 
-/// A session with one active work area and a DOS console.
-pub struct Session {
-    directory: PathBuf,
+const WORK_AREA_COUNT: usize = 10;
+
+#[derive(Clone, Copy, Default)]
+pub enum Profile {
+    Dbase2,
+    #[default]
+    Dbase3,
+}
+
+#[derive(Default)]
+struct AreaState {
     table: Option<OpenTable>,
     locate: Option<Expression>,
     found: bool,
+}
+
+/// A DOS session with a selected work area.
+pub struct Session {
+    directory: PathBuf,
+    profile: Profile,
+    areas: [AreaState; WORK_AREA_COUNT],
+    selected: usize,
+    assist: Option<Assist>,
     fullscreen: Option<FullScreen>,
     programs: Vec<program::Program>,
     program_steps: usize,
@@ -66,15 +95,24 @@ pub struct Session {
 impl Session {
     /// Starts at the dot prompt with the supplied working directory.
     pub fn new(directory: PathBuf) -> Self {
+        Self::with_profile(directory, Profile::Dbase3)
+    }
+
+    pub fn with_profile(directory: PathBuf, profile: Profile) -> Self {
         let mut screen = Screen::new();
-        screen.line("HeritageWare dBASE III 1.00");
-        screen.line("Profile: dBASE III 1.00 (DOS)");
+        let name = match profile {
+            Profile::Dbase2 => "dBASE II",
+            Profile::Dbase3 => "dBASE III 1.00",
+        };
+        screen.line(&format!("HeritageWare {name}"));
+        screen.line(&format!("Profile: {name} (DOS)"));
         screen.line(&format!("Directory: {}", directory.display()));
         let mut session = Self {
             directory,
-            table: None,
-            locate: None,
-            found: false,
+            profile,
+            areas: Default::default(),
+            selected: 0,
+            assist: None,
             fullscreen: None,
             programs: Vec::new(),
             program_steps: 0,
@@ -104,7 +142,9 @@ impl Session {
     pub fn buffer(&self) -> &ScreenBuffer {
         self.fullscreen
             .as_ref()
-            .map_or(&self.screen.buffer, |screen| &screen.buffer)
+            .map(|screen| &screen.buffer)
+            .or_else(|| self.assist.as_ref().map(|menu| &menu.buffer))
+            .unwrap_or(&self.screen.buffer)
     }
 
     fn handle_key(&mut self, key: KeyEvent) {
@@ -124,14 +164,17 @@ impl Session {
                     }
                 },
             }
+        } else if let Some(menu) = &mut self.assist {
+            match menu.key(key) {
+                assist::Action::Stay => {}
+                assist::Action::Exit => self.assist = None,
+                assist::Action::Dispatch(line) => self.submit_line(&line),
+            }
+        } else if key.code == KeyCode::F(2) && matches!(self.profile, Profile::Dbase3) {
+            self.assist = Some(Assist::new());
         } else if key.code == KeyCode::Enter && !key.modifiers.ctrl && !key.modifiers.alt {
             let line = self.editor.submit();
-            self.screen.echo(&line);
-            if !line.trim().is_empty()
-                && let Err(error) = self.dispatch(&line)
-            {
-                self.screen.line(&error);
-            }
+            self.submit_line(&line);
         } else {
             self.editor.edit(key);
         }
@@ -139,38 +182,57 @@ impl Session {
         self.refresh_prompt();
     }
 
+    fn submit_line(&mut self, line: &str) {
+        self.screen.echo(line);
+        if !line.trim().is_empty()
+            && let Err(error) = self.dispatch(line)
+        {
+            self.screen.line(&error);
+        }
+    }
+
     fn finish(&mut self) {
+        self.assist = None;
         self.finished = true;
         self.screen.buffer.set_cursor_visible(false);
     }
 
     fn refresh_prompt(&mut self) {
         if let Some(screen) = &mut self.fullscreen {
-            screen.draw(self.table.as_ref().map(|table| &table.area));
+            screen.draw(
+                self.areas[self.selected]
+                    .table
+                    .as_ref()
+                    .map(|table| &table.area),
+            );
             return;
         }
         if !self.finished {
             self.screen.prompt(&self.editor);
         }
         if self.screen.status_enabled() {
-            let status = if let Some(OpenTable { alias, area, .. }) = &self.table {
-                let cursor = area.cursor();
-                let position = if cursor.eof {
-                    "EOF".to_owned()
+            let status =
+                if let Some(OpenTable { alias, area, .. }) = &self.areas[self.selected].table {
+                    let cursor = area.cursor();
+                    let position = if cursor.eof {
+                        "EOF".to_owned()
+                    } else {
+                        cursor.recno.to_string()
+                    };
+                    let deleted = if cursor.deleted { "  Del" } else { "" };
+                    let alias: String = alias.chars().take(24).collect();
+                    format!(
+                        "{alias}  Rec: {position}/{}{deleted}",
+                        area.table().record_count()
+                    )
                 } else {
-                    cursor.recno.to_string()
+                    NO_TABLE.to_owned()
                 };
-                let deleted = if cursor.deleted { "  Del" } else { "" };
-                let alias: String = alias.chars().take(24).collect();
-                format!(
-                    "{alias}  Rec: {position}/{}{deleted}",
-                    area.table().record_count()
-                )
-            } else {
-                NO_TABLE.to_owned()
-            };
             self.screen
                 .write_status(&format!("{status}  DELETED {}", on_off(self.hide_deleted)));
+        }
+        if let Some(menu) = &mut self.assist {
+            menu.draw(&self.screen.buffer);
         }
     }
 
@@ -179,7 +241,12 @@ impl Session {
     }
 
     fn execute(&mut self, command: Command<'_>) -> Result<(), String> {
+        if matches!(self.profile, Profile::Dbase2) && command.requires_dbase3() {
+            return Err("Command unavailable in the dBASE II profile".into());
+        }
         match command {
+            Command::Select(selector) => self.selected = area_number(&self.areas, selector)?,
+            Command::Assist => self.assist = Some(Assist::new()),
             Command::Use(name) => self.use_table(name)?,
             Command::Create(name) => self.create(name)?,
             Command::Append { blank: true } => self.append_blank()?,
@@ -203,7 +270,11 @@ impl Session {
             Command::Modify(name) => self.modify(name)?,
             Command::Do(name) => self.open_program(name)?,
             Command::Navigate(Navigation::SetDeleted(enabled)) => {
-                if let Some(table) = &mut self.table {
+                for table in self
+                    .areas
+                    .iter_mut()
+                    .filter_map(|state| state.table.as_mut())
+                {
                     table
                         .area
                         .execute(Navigation::SetDeleted(enabled))
@@ -218,24 +289,36 @@ impl Session {
             }
             Command::SetStatus(enabled) => self.screen.set_status(enabled),
             Command::SetHeading(enabled) => self.heading = enabled,
-            Command::List { scope, off, filter } => self.list(scope, off, filter)?,
+            Command::List {
+                scope,
+                off,
+                columns,
+                filter,
+            } => self.list(scope, off, columns, filter)?,
             Command::Structure => self.structure()?,
-            Command::Status => self.status(),
+            Command::Status(selector) => {
+                let selected =
+                    selector.map_or(Ok(self.selected), |name| area_number(&self.areas, name))?;
+                self.status(selected);
+            }
             Command::Locate(source) => {
                 let area = self.area()?;
                 let expression = Expression::parse(source, area.table().fields())?;
-                let record = find(area, 0, &expression, self.found)?;
+                let record = find(area, 0, &expression, self.work())?;
                 self.place_locate(record)?;
-                self.locate = Some(expression);
+                self.areas[self.selected].locate = Some(expression);
             }
             Command::Continue => {
                 let area = self.area()?;
-                let expression = self.locate.as_ref().ok_or("No LOCATE in effect")?;
+                let expression = self.areas[self.selected]
+                    .locate
+                    .as_ref()
+                    .ok_or("No LOCATE in effect")?;
                 let record = find(
                     area,
                     area.rank(area.cursor().recno) + 1,
                     expression,
-                    self.found,
+                    self.work(),
                 )?;
                 self.place_locate(record)?;
             }
@@ -244,7 +327,11 @@ impl Session {
             Command::Dir => self.dir()?,
             Command::Clear => self.screen.clear(),
             Command::Help => {
-                for line in HELP {
+                let help = match self.profile {
+                    Profile::Dbase2 => DBASE2_HELP,
+                    Profile::Dbase3 => HELP,
+                };
+                for line in help {
                     self.screen.line(line);
                 }
             }
@@ -254,11 +341,16 @@ impl Session {
     }
 
     fn area(&self) -> Result<&WorkArea<'static, 'static>, &'static str> {
-        self.table.as_ref().map(|table| &table.area).ok_or(NO_TABLE)
+        self.areas[self.selected]
+            .table
+            .as_ref()
+            .map(|table| &table.area)
+            .ok_or(NO_TABLE)
     }
 
     fn area_mut(&mut self) -> Result<&mut WorkArea<'static, 'static>, &'static str> {
-        self.table
+        self.areas[self.selected]
+            .table
             .as_mut()
             .map(|table| &mut table.area)
             .ok_or(NO_TABLE)
@@ -269,25 +361,55 @@ impl Session {
             let table_error = |error: &dyn std::error::Error| format!("Cannot USE {name}: {error}");
             let path =
                 files::table_path(&self.directory, name).map_err(|error| table_error(&error))?;
-            let bytes = read_input(&path, MAX_FILE_BYTES).map_err(|error| table_error(&error))?;
-            let table = Table::parse_owned(bytes).map_err(|error| table_error(&error))?;
+            let dbf_path = path.canonicalize().map_err(|error| table_error(&error))?;
+            let bytes =
+                read_input(&dbf_path, MAX_FILE_BYTES).map_err(|error| table_error(&error))?;
+            let mut table = match self.profile {
+                Profile::Dbase2 => dbase2::parse_owned(bytes),
+                Profile::Dbase3 => Table::parse_owned(bytes),
+            }
+            .map_err(|error| table_error(&error))?;
+            let memo_path = if table.marker() == 0x83 {
+                let (path, with_memos) = write::read_memos(&dbf_path, table)
+                    .map_err(|error| format!("Cannot USE {name}: {error}"))?;
+                table = with_memos;
+                Some(path)
+            } else {
+                None
+            };
             let index = index
                 .map(|name| ActiveIndex::read(&self.directory, name, &table))
                 .transpose()?;
-            let mut open = OpenTable::new(path, table, self.hide_deleted);
+            let mut open = OpenTable::new(path, dbf_path, table, memo_path, self.hide_deleted);
+            self.ensure_available(&open)?;
             open.attach(index);
             Some(open)
         } else {
             None
         };
-        self.table = table;
-        self.reset_search();
+        self.areas[self.selected] = AreaState {
+            table,
+            ..AreaState::default()
+        };
+        Ok(())
+    }
+
+    fn ensure_available(&self, open: &OpenTable) -> Result<(), &'static str> {
+        if self.areas.iter().enumerate().any(|(number, state)| {
+            number != self.selected
+                && state.table.as_ref().is_some_and(|table| {
+                    table.alias == open.alias || table.dbf_path == open.dbf_path
+                })
+        }) {
+            return Err("Table or alias already in use in another work area");
+        }
         Ok(())
     }
 
     fn reset_search(&mut self) {
-        self.locate = None;
-        self.found = false;
+        let state = &mut self.areas[self.selected];
+        state.locate = None;
+        state.found = false;
     }
 
     fn open_program(&mut self, name: &str) -> Result<(), String> {
@@ -308,7 +430,7 @@ impl Session {
     }
 
     fn run_programs(&mut self) {
-        while !self.finished && self.fullscreen.is_none() {
+        while !self.finished && self.fullscreen.is_none() && self.assist.is_none() {
             let Some(frame) = self.programs.last_mut() else {
                 break;
             };
@@ -351,9 +473,19 @@ impl Session {
         }
     }
 
-    fn list(&mut self, scope: Scope, off: bool, filter: Option<&str>) -> Result<(), &'static str> {
-        let OpenTable { area, .. } = self.table.as_mut().ok_or(NO_TABLE)?;
+    fn list(
+        &mut self,
+        scope: Scope,
+        off: bool,
+        columns: Option<&str>,
+        filter: Option<&str>,
+    ) -> Result<(), &'static str> {
+        let work = WorkAreas::new(&self.areas, self.selected);
+        let area = &work.open().ok_or(NO_TABLE)?.area;
         let table = area.table();
+        let columns = columns
+            .map(|source| Expression::columns(source, table.fields()))
+            .transpose()?;
         let filter = filter
             .map(|source| Expression::parse(source, table.fields()))
             .transpose()?;
@@ -370,7 +502,19 @@ impl Session {
             Scope::Record(number) => (area.rank(number), 1, true),
         };
         if self.heading {
-            self.screen.line(&heading(table.fields(), off));
+            let heading = match &columns {
+                Some(columns) => format!(
+                    "{}{}",
+                    if off { "  " } else { "Record#  " },
+                    columns
+                        .iter()
+                        .map(|(name, _)| *name)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ),
+                None => heading(table.fields(), off),
+            };
+            self.screen.line(&heading);
         }
         let mut last_displayed = None;
         let mut displayed = 0;
@@ -380,13 +524,19 @@ impl Session {
             .filter(|record| physical || area.is_visible(record))
             .take(limit);
         for record in records {
-            if matches_filter(filter.as_ref(), &record, count, self.found)? {
-                self.screen.line(&row(table.fields(), &record, off));
+            let context = work.record_context(&record);
+            if matches_filter(filter.as_ref(), &context)? {
+                let row = match &columns {
+                    Some(columns) => projected_row(columns, &context, &record, off)?,
+                    None => row(table.fields(), &record, off),
+                };
+                self.screen.line(&row);
                 displayed += 1;
                 last_displayed = Some(record.number());
             }
         }
 
+        let area = self.area_mut()?;
         match scope {
             Scope::All => area.move_to_eof(),
             Scope::Next(limit) if displayed < limit => area.move_to_eof(),
@@ -402,7 +552,8 @@ impl Session {
     }
 
     fn structure(&mut self) -> Result<(), &'static str> {
-        let OpenTable { path, area, .. } = self.table.as_ref().ok_or(NO_TABLE)?;
+        let OpenTable { path, area, .. } =
+            self.areas[self.selected].table.as_ref().ok_or(NO_TABLE)?;
         let table = area.table();
         self.screen
             .line(&format!("Structure for database: {}", file_name(path)));
@@ -416,6 +567,7 @@ impl Session {
                 FieldType::Numeric => "Numeric",
                 FieldType::Logical => "Logical",
                 FieldType::Date => "Date",
+                FieldType::Memo => "Memo",
             };
             self.screen.line(&format!(
                 "{:>5}  {:<10}  {kind:<9}  {:>5}  {:>3}",
@@ -428,13 +580,19 @@ impl Session {
         Ok(())
     }
 
-    fn status(&mut self) {
-        self.screen.line("Work area: 1");
-        if let Some(OpenTable { path, area, .. }) = &self.table {
+    fn status(&mut self, selected: usize) {
+        self.screen.line(&format!("Work area: {}", selected + 1));
+        if let Some(OpenTable {
+            path, alias, area, ..
+        }) = &self.areas[selected].table
+        {
             let Cursor {
                 recno, bof, eof, ..
             } = area.cursor();
             self.screen.line(&format!("Table: {}", file_name(path)));
+            if matches!(self.profile, Profile::Dbase3) {
+                self.screen.line(&format!("Alias: {alias}"));
+            }
             self.screen.line(&format!(
                 "RECNO(): {recno}  BOF(): {}  EOF(): {}",
                 logical(bof),
@@ -452,7 +610,7 @@ impl Session {
     }
 
     fn place_locate(&mut self, record: Option<usize>) -> Result<(), String> {
-        self.found = record.is_some();
+        self.areas[self.selected].found = record.is_some();
         let area = self.area_mut()?;
         if let Some(number) = record {
             area.execute(Navigation::Go(number))
@@ -468,13 +626,13 @@ impl Session {
     fn count(&mut self, filter: Option<&str>) -> Result<(), &'static str> {
         let area = self.area()?;
         let table = area.table();
-        let count = table.record_count();
+        let work = self.work();
         let filter = filter
             .map(|source| Expression::parse(source, table.fields()))
             .transpose()?;
         let mut matches = 0;
         for record in table.records().filter(|record| area.is_visible(record)) {
-            if matches_filter(filter.as_ref(), &record, count, self.found)? {
+            if matches_filter(filter.as_ref(), &work.record_context(&record))? {
                 matches += 1;
             }
         }
@@ -489,15 +647,21 @@ impl Session {
     }
 
     fn evaluate(&self, source: &str) -> Result<Value, &'static str> {
-        let area = self.area().ok();
+        let work = self.work();
+        let area = work.open().map(|table| &table.area);
         let record = area.and_then(WorkArea::current);
         let fields = area.map_or(&[][..], |area| area.table().fields());
         Expression::parse(source, fields)?.evaluate(&Context {
             record: record.as_ref(),
             cursor: area.map(WorkArea::cursor),
             count: area.map_or(0, |area| area.table().record_count()),
-            found: self.found,
+            found: self.areas[self.selected].found,
+            work: Some(work),
         })
+    }
+
+    fn work(&self) -> WorkAreas<'_> {
+        WorkAreas::new(&self.areas, self.selected)
     }
 
     fn dir(&mut self) -> Result<(), String> {
@@ -526,15 +690,14 @@ fn find(
     area: &WorkArea<'_, '_>,
     skip: usize,
     expression: &Expression,
-    found: bool,
+    work: WorkAreas<'_>,
 ) -> Result<Option<usize>, &'static str> {
-    let table = area.table();
     for record in area
         .ordered_records()
         .skip(skip)
         .filter(|record| area.is_visible(record))
     {
-        if matches_filter(Some(expression), &record, table.record_count(), found)? {
+        if matches_filter(Some(expression), &work.record_context(&record))? {
             return Ok(Some(record.number()));
         }
     }
@@ -543,34 +706,113 @@ fn find(
 
 fn matches_filter(
     filter: Option<&Expression>,
-    record: &Record<'_>,
-    count: usize,
-    found: bool,
+    context: &Context<'_, '_>,
 ) -> Result<bool, &'static str> {
-    let Some(filter) = filter else {
-        return Ok(true);
-    };
-    filter
-        .evaluate(&record_context(record, count, found))?
-        .logical()
+    match filter {
+        Some(filter) => filter.evaluate(context)?.logical(),
+        None => Ok(true),
+    }
 }
 
-fn record_context<'a, 'data>(
-    record: &'a Record<'data>,
-    count: usize,
-    found: bool,
-) -> Context<'a, 'data> {
-    Context {
-        record: Some(record),
-        cursor: Some(Cursor {
-            recno: record.number(),
-            bof: false,
-            eof: false,
-            deleted: record.deleted(),
-        }),
-        count,
-        found,
+#[derive(Clone, Copy)]
+struct WorkAreas<'a> {
+    areas: &'a [AreaState; WORK_AREA_COUNT],
+    selected: usize,
+}
+
+impl<'a> WorkAreas<'a> {
+    fn new(areas: &'a [AreaState; WORK_AREA_COUNT], selected: usize) -> Self {
+        Self { areas, selected }
     }
+
+    fn open(self) -> Option<&'a OpenTable> {
+        self.areas[self.selected].table.as_ref()
+    }
+
+    fn alias(self) -> &'a str {
+        self.open().map_or("", |table| &table.alias)
+    }
+
+    fn qualified(
+        self,
+        alias: &str,
+        name: &str,
+        record: Option<&Record<'_>>,
+    ) -> Result<Value, &'static str> {
+        let selected = area_number(self.areas, alias)?;
+        let table = self.areas[selected].table.as_ref().ok_or(NO_TABLE)?;
+        let (index, field) = table
+            .area
+            .table()
+            .fields()
+            .iter()
+            .enumerate()
+            .find(|(_, field)| field.name().eq_ignore_ascii_case(name))
+            .ok_or("Variable not found")?;
+        if selected == self.selected {
+            field_value(
+                field.kind(),
+                record.ok_or("End of file encountered")?,
+                index,
+            )
+        } else {
+            let record = table.area.current().ok_or("End of file encountered")?;
+            field_value(field.kind(), &record, index)
+        }
+    }
+
+    fn record_context<'record, 'data>(
+        self,
+        record: &'record Record<'data>,
+    ) -> Context<'record, 'data>
+    where
+        'a: 'record,
+    {
+        Context {
+            record: Some(record),
+            cursor: Some(Cursor {
+                recno: record.number(),
+                bof: false,
+                eof: false,
+                deleted: record.deleted(),
+            }),
+            count: self
+                .open()
+                .expect("record has a work area")
+                .area
+                .table()
+                .record_count(),
+            found: self.areas[self.selected].found,
+            work: Some(self),
+        }
+    }
+}
+
+fn area_number(
+    areas: &[AreaState; WORK_AREA_COUNT],
+    selector: &str,
+) -> Result<usize, &'static str> {
+    if let Ok(number) = selector.parse::<usize>() {
+        return (1..=WORK_AREA_COUNT)
+            .contains(&number)
+            .then(|| number - 1)
+            .ok_or("Invalid work area");
+    }
+    if let [letter] = selector.as_bytes() {
+        let letter = letter.to_ascii_uppercase();
+        if (b'A'..=b'J').contains(&letter) {
+            return Ok(usize::from(letter - b'A'));
+        }
+    }
+    areas
+        .iter()
+        .position(|state| {
+            state
+                .table
+                .as_ref()
+                .is_some_and(|table| table.alias.eq_ignore_ascii_case(selector))
+        })
+        .ok_or("Alias not found")
 }
 
 fn heading(fields: &[Field], off: bool) -> String {
@@ -582,16 +824,39 @@ fn heading(fields: &[Field], off: bool) -> String {
     output
 }
 
-fn row(fields: &[Field], record: &Record<'_>, off: bool) -> String {
+fn row_prefix(record: &Record<'_>, off: bool) -> String {
     let marker = if record.deleted() { '*' } else { ' ' };
-    let mut output = if off {
+    if off {
         format!("{marker} ")
     } else {
         format!("{:>7}{marker} ", record.number())
-    };
-    for (field, bytes) in fields.iter().zip(record.values()) {
+    }
+}
+
+fn projected_row(
+    columns: &[(&str, Expression)],
+    context: &Context<'_, '_>,
+    record: &Record<'_>,
+    off: bool,
+) -> Result<String, &'static str> {
+    let mut output = row_prefix(record, off);
+    for (name, expression) in columns {
+        let value = expression.evaluate(context)?;
+        let width = name.chars().count();
+        write!(output, "{:<width$} ", value.to_string()).expect("write to string");
+    }
+    Ok(output)
+}
+
+fn row(fields: &[Field], record: &Record<'_>, off: bool) -> String {
+    let mut output = row_prefix(record, off);
+    for (index, (field, bytes)) in fields.iter().zip(record.values()).enumerate() {
         let width = column_width(field);
-        let value = decode_field(bytes);
+        let value = if field.kind() == FieldType::Memo {
+            display_field(record, index, field.kind())
+        } else {
+            decode_field(bytes)
+        };
         if field.kind() == FieldType::Numeric {
             write!(output, "{value:>width$} ").expect("write to string");
         } else {

@@ -114,7 +114,8 @@ fn header_count(path: &Path) -> Option<u32> {
     let mut header = [0; 32];
     File::open(path).ok()?.read_exact(&mut header).ok()?;
     match header {
-        [0x03, _, _, _, a, b, c, d, ..] => Some(u32::from_le_bytes([a, b, c, d])),
+        [0x02, a, b, ..] => Some(u32::from(u16::from_le_bytes([a, b]))),
+        [0x03 | 0x83, _, _, _, a, b, c, d, ..] => Some(u32::from_le_bytes([a, b, c, d])),
         _ => None,
     }
 }

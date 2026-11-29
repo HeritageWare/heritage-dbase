@@ -8,9 +8,13 @@ use heritage_dos_console::{
 };
 
 use crate::dbf::dbase3::{Field, FieldType, Record, writer::FieldSpec};
+use crate::dbf::{dbase2, dbase3};
 use crate::runtime::dbase3::WorkArea;
 
-use super::expression::decode_field;
+use super::{
+    Profile,
+    expression::{decode_memo, display_field},
+};
 
 const NORMAL: Attr = Attr::new(Color::LightGray, Color::Blue);
 const TITLE: Attr = Attr::new(Color::White, Color::Blue);
@@ -19,6 +23,7 @@ const ERROR: Attr = Attr::new(Color::Yellow, Color::Blue);
 const BODY: usize = 3;
 const HEIGHT: usize = ROWS - BODY - 3;
 const FOOTER: usize = ROWS - 1;
+const MAX_MEMO_EDIT_CHARS: usize = 65_535;
 pub(super) const MAX_PROGRAM_BYTES: usize = 1024 * 1024;
 
 pub(super) enum Action {
@@ -58,8 +63,15 @@ impl FullScreen {
                 "Enter/Tab Next  Up/Down Field  Ctrl+W Save  Esc Cancel"
             }
             Editor::Records(editor) => {
-                editor.draw(frame, area.expect("record editor has a table"));
-                if editor.mode == RecordMode::Browse {
+                let area = area.expect("record editor has a table");
+                editor.draw(frame, area);
+                if editor.is_memo(area) {
+                    if editor.mode == RecordMode::Browse {
+                        "Arrows Move  Ctrl+N New line  Ctrl+T Delete/Recall  Ctrl+W Save  Esc Cancel"
+                    } else {
+                        "Enter/Tab Next  Ctrl+N New line  Ctrl+W Save  Esc Cancel"
+                    }
+                } else if editor.mode == RecordMode::Browse {
                     "Arrows Move  PgUp/PgDn Page  Ctrl+T Delete/Recall  Ctrl+W Save  Esc Cancel"
                 } else if editor.mode == RecordMode::Edit {
                     "Enter/Tab Next  PgUp/PgDn Record  Ctrl+W Save  Esc Cancel"
@@ -86,12 +98,21 @@ impl FullScreen {
             if matches!(key.code, KeyCode::Char('w' | 'W')) {
                 return Action::Save;
             }
-            if matches!(key.code, KeyCode::Char('t' | 'T'))
-                && let Editor::Records(editor) = &mut self.editor
-                && editor.mode == RecordMode::Browse
-            {
-                editor.toggle(area.expect("browse has a table"));
-                self.error = None;
+            if let Editor::Records(editor) = &mut self.editor {
+                let area = area.expect("record editor has a table");
+                match key.code {
+                    KeyCode::Char('t' | 'T') if editor.mode == RecordMode::Browse => {
+                        editor.toggle(area);
+                        self.error = None;
+                    }
+                    KeyCode::Char('n' | 'N')
+                        if editor.position.is_some() && editor.is_memo(area) =>
+                    {
+                        editor.edit(area, KeyCode::Char('\n'));
+                        self.error = None;
+                    }
+                    _ => {}
+                }
             }
             return Action::Stay;
         }
@@ -163,13 +184,27 @@ impl Input {
         }
     }
 
+    fn memo_break(&mut self) {
+        if self.chars.len() + 2 <= MAX_MEMO_EDIT_CHARS {
+            self.chars.splice(self.cursor..self.cursor, ['\r', '\n']);
+            self.cursor += 2;
+            self.dirty = true;
+        }
+    }
+
     fn draw(&self, frame: &mut ScreenBuffer, row: usize, col: usize, width: usize, active: bool) {
         let start = if active {
             (self.cursor + 1).saturating_sub(width)
         } else {
             0
         };
-        let value: String = self.chars.iter().skip(start).take(width).collect();
+        let value: String = self
+            .chars
+            .iter()
+            .skip(start)
+            .take(width)
+            .map(|&ch| if ch.is_control() { ' ' } else { ch })
+            .collect();
         let attr = if active { SELECTED } else { NORMAL };
         write(frame, row, col, width, &format!("{value:<width$}"), attr);
         if active {
@@ -180,15 +215,17 @@ impl Input {
 
 pub(super) struct Structure {
     pub path: PathBuf,
+    profile: Profile,
     rows: Vec<[Input; 4]>,
     row: usize,
     column: usize,
 }
 
 impl Structure {
-    pub fn new(path: PathBuf) -> Self {
+    pub fn new(path: PathBuf, profile: Profile) -> Self {
         Self {
             path,
+            profile,
             rows: vec![Default::default()],
             row: 0,
             column: 0,
@@ -196,6 +233,10 @@ impl Structure {
     }
 
     fn key(&mut self, key: KeyCode) -> Action {
+        let max_fields = match self.profile {
+            Profile::Dbase2 => dbase2::MAX_FIELDS,
+            Profile::Dbase3 => dbase3::MAX_FIELDS,
+        };
         match key {
             KeyCode::Enter | KeyCode::Tab
                 if self.column == 0
@@ -207,7 +248,7 @@ impl Structure {
             KeyCode::Enter | KeyCode::Tab => {
                 if self.column < 3 {
                     self.column += 1;
-                } else if self.row < 127 {
+                } else if self.row + 1 < max_fields {
                     if self.row + 1 == self.rows.len() {
                         self.rows.push(Default::default());
                     }
@@ -239,12 +280,19 @@ impl Structure {
                 "C" => FieldType::Character,
                 "N" => FieldType::Numeric,
                 "L" => FieldType::Logical,
-                "D" => FieldType::Date,
-                _ => return Err(invalid("Enter type C, N, L or D")),
+                "D" if matches!(self.profile, Profile::Dbase3) => FieldType::Date,
+                "M" if matches!(self.profile, Profile::Dbase3) => FieldType::Memo,
+                _ => {
+                    return Err(invalid(match self.profile {
+                        Profile::Dbase2 => "Enter type C, N or L",
+                        Profile::Dbase3 => "Enter type C, N, L, D or M",
+                    }));
+                }
             };
             let width = match (width.text().as_str(), kind) {
                 ("", FieldType::Logical) => 1,
                 ("", FieldType::Date) => 8,
+                ("", FieldType::Memo) => 10,
                 (value, _) => value.parse().map_err(|_| invalid("Enter a field width"))?,
             };
             let decimals = match decimals.text().as_str() {
@@ -415,9 +463,18 @@ impl Records {
         let limit = match field.kind() {
             FieldType::Logical => 7,
             FieldType::Numeric => field.width() + 4,
+            FieldType::Memo => MAX_MEMO_EDIT_CHARS,
             _ => field.width(),
         };
-        input.edit(key, limit);
+        if key == KeyCode::Char('\n') {
+            input.memo_break();
+        } else {
+            input.edit(key, limit);
+        }
+    }
+
+    fn is_memo(&self, area: &WorkArea<'_, '_>) -> bool {
+        area.table().fields()[self.field].kind() == FieldType::Memo
     }
 
     fn toggle(&mut self, area: &WorkArea<'_, '_>) {
@@ -462,7 +519,11 @@ impl Records {
         {
             let row = BODY + index - top;
             write(frame, row, 3, 12, field.name(), TITLE);
-            let width = (field.width() + 1).clamp(10, COLS - 19);
+            let width = if field.kind() == FieldType::Memo {
+                COLS - 19
+            } else {
+                (field.width() + 1).clamp(10, COLS - 19)
+            };
             self.draw_field(
                 frame,
                 (row, 16, width),
@@ -548,7 +609,14 @@ impl Records {
         if let Some(input) = draft {
             input.draw(frame, row, column, width, active);
         } else {
-            let mut input = initial(record, index, field);
+            let mut input = if field.kind() == FieldType::Memo {
+                let memo = record
+                    .and_then(|record| record.memo(index))
+                    .unwrap_or_default();
+                Input::new(&decode_memo(&memo[..width.min(memo.len())]))
+            } else {
+                initial(record, index, field)
+            };
             input.cursor = 0;
             input.draw(frame, row, column, width, active);
         }
@@ -563,11 +631,11 @@ fn initial(record: Option<&Record<'_>>, index: usize, field: &Field) -> Input {
     let Some(record) = record else {
         return Input::default();
     };
-    let text = decode_field(record.values().nth(index).expect("field exists"));
-    let text = if field.kind() == FieldType::Numeric {
-        text.trim_ascii()
-    } else {
-        text.trim_end_matches(' ')
+    let text = display_field(record, index, field.kind());
+    let text = match field.kind() {
+        FieldType::Numeric => text.trim_ascii(),
+        FieldType::Memo => &text,
+        _ => text.trim_end_matches(' '),
     };
     Input::new(text)
 }

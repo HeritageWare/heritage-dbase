@@ -1,16 +1,19 @@
-//! Bounded reader for the non-memo, fixed-width DOS dBASE III DBF profile.
+//! Bounded reader for the fixed-width DOS dBASE III DBF profiles.
 
 use std::borrow::Cow;
 use std::fmt;
 use std::ops::Range;
+use std::sync::Arc;
 
 use xbase_core::records::RecordArea;
+
+use super::dbt::MemoFile;
 
 pub(crate) mod writer;
 
 const HEADER_WIDTH: usize = 32;
 const DESCRIPTOR_WIDTH: usize = 32;
-const MAX_FIELDS: usize = 128;
+pub(crate) const MAX_FIELDS: usize = 128;
 
 /// Maximum DBF input and output size.
 pub const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
@@ -22,6 +25,7 @@ pub enum Error {
     Header(&'static str),
     Field { index: usize, reason: &'static str },
     Records(&'static str),
+    Memo(&'static str),
     DeletionFlag { record: usize, flag: u8 },
 }
 
@@ -32,6 +36,7 @@ impl fmt::Display for Error {
             Self::UnsupportedMarker(marker) => write!(f, "unsupported DBF marker 0x{marker:02X}"),
             Self::Header(reason) => write!(f, "invalid DBF header: {reason}"),
             Self::Field { index, reason } => write!(f, "invalid DBF field {index}: {reason}"),
+            Self::Memo(reason) => write!(f, "invalid DBT memo data: {reason}"),
             Self::Records(reason) => write!(f, "invalid DBF record area: {reason}"),
             Self::DeletionFlag { record, flag } => {
                 write!(
@@ -51,6 +56,7 @@ pub enum FieldType {
     Numeric,
     Logical,
     Date,
+    Memo,
 }
 
 impl FieldType {
@@ -60,6 +66,7 @@ impl FieldType {
             Self::Numeric => 'N',
             Self::Logical => 'L',
             Self::Date => 'D',
+            Self::Memo => 'M',
         }
     }
 }
@@ -95,6 +102,8 @@ impl Field {
 pub struct UpdateDate(pub [u8; 3]);
 
 pub struct Table<'a> {
+    marker: u8,
+    memos: Option<Arc<MemoFile>>,
     update_date: UpdateDate,
     record_width: usize,
     record_count: usize,
@@ -116,7 +125,8 @@ impl<'a> Table<'a> {
         let header = bytes
             .get(..HEADER_WIDTH)
             .ok_or(Error::Header("truncated fixed header"))?;
-        if header[0] != 0x03 {
+        let marker = header[0];
+        if !matches!(marker, 0x03 | 0x83) {
             return Err(Error::UnsupportedMarker(header[0]));
         }
 
@@ -140,26 +150,44 @@ impl<'a> Table<'a> {
             return Err(Error::Limit("128 fields"));
         }
 
-        let mut fields = Vec::with_capacity(descriptors.len());
-        let mut width = 1;
-        for (index, descriptor) in descriptors.iter().enumerate() {
-            let field = parse_field(index + 1, descriptor, width)?;
-            width = field.span.end;
-            if fields
-                .iter()
-                .any(|other: &Field| other.name.eq_ignore_ascii_case(&field.name))
-            {
-                return Err(Error::Field {
-                    index: index + 1,
-                    reason: "duplicate field name",
-                });
-            }
-            fields.push(field);
+        let fields = read_fields(descriptors.iter().map(|descriptor| {
+            (
+                &descriptor[..11],
+                descriptor[11],
+                descriptor[16],
+                descriptor[17],
+            )
+        }))?;
+        let has_memos = fields.iter().any(|field| field.kind() == FieldType::Memo);
+        if (marker == 0x83) != has_memos {
+            return Err(Error::UnsupportedMarker(marker));
         }
-        if width != record_width {
+        Self::from_layout(
+            bytes,
+            marker,
+            update_date,
+            header_width,
+            record_width,
+            record_count,
+            fields,
+        )
+    }
+
+    pub(super) fn from_layout(
+        bytes: Cow<'a, [u8]>,
+        marker: u8,
+        update_date: UpdateDate,
+        header_width: usize,
+        record_width: usize,
+        record_count: usize,
+        fields: Vec<Field>,
+    ) -> Result<Self, Error> {
+        if fields
+            .last()
+            .is_none_or(|field| field.span.end != record_width)
+        {
             return Err(Error::Header("record width differs from field widths"));
         }
-
         let payload_width = record_width
             .checked_mul(record_count)
             .ok_or(Error::Records("declared dimensions overflow"))?;
@@ -184,6 +212,8 @@ impl<'a> Table<'a> {
         }
 
         Ok(Self {
+            marker,
+            memos: None,
             update_date,
             record_width,
             record_count,
@@ -191,6 +221,39 @@ impl<'a> Table<'a> {
             bytes,
             record_range: header_width..record_end,
         })
+    }
+
+    pub fn marker(&self) -> u8 {
+        self.marker
+    }
+
+    /// Attach a dBASE III DBT sidecar and validate every physical record's memo pointers.
+    pub fn with_memos(self, bytes: Vec<u8>) -> Result<Self, Error> {
+        self.attach_memos(Some(Arc::new(MemoFile::parse(bytes)?)))
+    }
+
+    fn attach_memos(mut self, memos: Option<Arc<MemoFile>>) -> Result<Self, Error> {
+        if let Some(file) = &memos {
+            if self.marker != 0x83 {
+                return Err(Error::Memo("table does not use a dBASE III DBT"));
+            }
+            let fields: Vec<_> = self
+                .fields
+                .iter()
+                .filter(|f| f.kind == FieldType::Memo)
+                .collect();
+            for record in self.records() {
+                for field in &fields {
+                    file.content(&record.bytes[field.span.clone()])?;
+                }
+            }
+        }
+        self.memos = memos;
+        Ok(self)
+    }
+
+    pub(crate) fn memo_bytes(&self) -> Option<&[u8]> {
+        self.memos.as_deref().map(MemoFile::bytes)
     }
 
     pub fn update_date(&self) -> UpdateDate {
@@ -219,6 +282,7 @@ impl<'a> Table<'a> {
         area.iter().enumerate().map(|(index, bytes)| Record {
             bytes,
             fields: &self.fields,
+            memos: self.memos.as_deref(),
             number: index + 1,
         })
     }
@@ -237,6 +301,7 @@ impl<'a> Table<'a> {
         Some(Record {
             bytes: &self.bytes[start..start + self.record_width],
             fields: &self.fields,
+            memos: self.memos.as_deref(),
             number,
         })
     }
@@ -251,6 +316,7 @@ impl Table<'static> {
 pub struct Record<'a> {
     bytes: &'a [u8],
     fields: &'a [Field],
+    memos: Option<&'a MemoFile>,
     number: usize,
 }
 
@@ -263,6 +329,15 @@ impl Record<'_> {
         self.bytes[0] == b'*'
     }
 
+    /// Read the memo text at a zero-based field index when a DBT is attached.
+    pub fn memo(&self, index: usize) -> Option<&[u8]> {
+        let field = self.fields.get(index)?;
+        if field.kind != FieldType::Memo {
+            return None;
+        }
+        self.memos?.content(&self.bytes[field.span.clone()]).ok()
+    }
+
     /// Iterate original field bytes, including spaces, in descriptor order.
     pub fn values(&self) -> impl ExactSizeIterator<Item = &[u8]> {
         self.fields
@@ -271,18 +346,43 @@ impl Record<'_> {
     }
 }
 
+pub(super) fn read_fields<'a>(
+    descriptors: impl Iterator<Item = (&'a [u8], u8, u8, u8)>,
+) -> Result<Vec<Field>, Error> {
+    let mut fields = Vec::new();
+    let mut start = 1;
+    for (index, (name, marker, width, decimals)) in descriptors.enumerate() {
+        let field = parse_field(index + 1, name, marker, usize::from(width), decimals, start)?;
+        start = field.span.end;
+        if fields
+            .iter()
+            .any(|other: &Field| other.name.eq_ignore_ascii_case(&field.name))
+        {
+            return Err(Error::Field {
+                index: index + 1,
+                reason: "duplicate field name",
+            });
+        }
+        fields.push(field);
+    }
+    Ok(fields)
+}
+
 fn parse_field(
     index: usize,
-    descriptor: &[u8; DESCRIPTOR_WIDTH],
+    raw_name: &[u8],
+    marker: u8,
+    width: usize,
+    decimals: u8,
     start: usize,
 ) -> Result<Field, Error> {
     let invalid = |reason| Error::Field { index, reason };
-    let end = descriptor[..11]
+    let end = raw_name
         .iter()
         .position(|&byte| byte == 0)
         .filter(|&end| end > 0)
         .ok_or_else(|| invalid("field name needs a terminator"))?;
-    let name = &descriptor[..end];
+    let name = &raw_name[..end];
     if !name
         .iter()
         .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
@@ -290,9 +390,7 @@ fn parse_field(
         return Err(invalid("unsupported field name"));
     }
 
-    let width = usize::from(descriptor[16]);
-    let decimals = descriptor[17];
-    let kind = match descriptor[11] {
+    let kind = match marker {
         b'C' if (1..=254).contains(&width) && decimals == 0 => FieldType::Character,
         b'N' if (1..=20).contains(&width)
             && (decimals == 0 || usize::from(decimals) + 2 <= width) =>
@@ -301,7 +399,8 @@ fn parse_field(
         }
         b'L' if width == 1 && decimals == 0 => FieldType::Logical,
         b'D' if width == 8 && decimals == 0 => FieldType::Date,
-        b'C' | b'N' | b'L' | b'D' => return Err(invalid("unsupported width or precision")),
+        b'M' if width == 10 && decimals == 0 => FieldType::Memo,
+        b'C' | b'N' | b'L' | b'D' | b'M' => return Err(invalid("unsupported width or precision")),
         _ => return Err(invalid("unsupported field type")),
     };
 

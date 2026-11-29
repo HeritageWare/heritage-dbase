@@ -4,10 +4,11 @@ use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
+use heritage_dbase::dbf::dbase2;
 use heritage_dbase::dbf::dbase3::{MAX_FILE_BYTES, Table};
 use heritage_dbase::read_input;
 use heritage_dbase::runtime::dbase3::{Command as Navigation, Position, WorkArea};
-use heritage_dbase::session::Session;
+use heritage_dbase::session::{Profile, Session};
 use heritage_dos_console::{CrosstermBackend, HeadlessBackend, parse_scripted_keys};
 
 const USAGE: &str = "Usage:\n  heritage-dbase dbf inspect <file.dbf>\n  heritage-dbase dbf rows <file.dbf> [--deleted on|off]\n  heritage-dbase dbf navigate <file.dbf> <commands.prg> [--cursor]\n\nSupported profile: DOS dBASE III, non-memo DBF (0x03).";
@@ -17,7 +18,10 @@ const MAX_COMMANDS: usize = 256;
 enum Command<'a> {
     Help,
     Session(SessionOptions<'a>),
-    Inspect(&'a Path),
+    Inspect {
+        path: &'a Path,
+        profile: Profile,
+    },
     Rows {
         path: &'a Path,
         hide_deleted: bool,
@@ -27,12 +31,6 @@ enum Command<'a> {
         script: &'a Path,
         show_cursor: bool,
     },
-}
-
-#[derive(Clone, Copy)]
-enum Profile {
-    Dbase2,
-    Dbase3,
 }
 
 #[derive(Default)]
@@ -45,8 +43,25 @@ struct SessionOptions<'a> {
 fn parse_args(args: &[OsString]) -> Option<Command<'_>> {
     match args {
         [arg] if arg == "--help" || arg == "-h" => Some(Command::Help),
-        [dbf, inspect, path] if dbf == "dbf" && inspect == "inspect" => {
-            Some(Command::Inspect(Path::new(path)))
+        [dbf, inspect, path] if dbf == "dbf" && inspect == "inspect" => Some(Command::Inspect {
+            path: Path::new(path),
+            profile: Profile::Dbase3,
+        }),
+        [dbf, inspect, flag, profile, path]
+            if dbf == "dbf" && inspect == "inspect" && flag == "--profile" =>
+        {
+            Some(Command::Inspect {
+                path: Path::new(path),
+                profile: parse_profile(profile)?,
+            })
+        }
+        [dbf, inspect, path, flag, profile]
+            if dbf == "dbf" && inspect == "inspect" && flag == "--profile" =>
+        {
+            Some(Command::Inspect {
+                path: Path::new(path),
+                profile: parse_profile(profile)?,
+            })
         }
         [dbf, rows, path] if dbf == "dbf" && rows == "rows" => Some(Command::Rows {
             path: Path::new(path),
@@ -97,11 +112,7 @@ fn parse_session_options(args: &[OsString]) -> Option<Command<'_>> {
         let value = args.next()?;
         match flag.to_str()? {
             "--profile" if options.profile.is_none() => {
-                options.profile = Some(match value.to_str()? {
-                    "dbase2" => Profile::Dbase2,
-                    "dbase3" => Profile::Dbase3,
-                    _ => return None,
-                });
+                options.profile = Some(parse_profile(value)?);
             }
             "--dir" if options.directory.is_none() => options.directory = Some(Path::new(value)),
             "--headless-keys" if options.keys.is_none() => options.keys = Some(Path::new(value)),
@@ -109,6 +120,14 @@ fn parse_session_options(args: &[OsString]) -> Option<Command<'_>> {
         }
     }
     Some(Command::Session(options))
+}
+
+fn parse_profile(value: &OsString) -> Option<Profile> {
+    match value.to_str()? {
+        "dbase2" => Some(Profile::Dbase2),
+        "dbase3" => Some(Profile::Dbase3),
+        _ => None,
+    }
 }
 
 fn main() -> ExitCode {
@@ -134,9 +153,6 @@ fn main() -> ExitCode {
 }
 
 fn run_session(options: SessionOptions<'_>) -> Result<(), Box<dyn Error>> {
-    if matches!(options.profile, Some(Profile::Dbase2)) {
-        return Err("The dBASE II DOS profile is not yet implemented.".into());
-    }
     let directory = options
         .directory
         .unwrap_or_else(|| Path::new("."))
@@ -144,7 +160,7 @@ fn run_session(options: SessionOptions<'_>) -> Result<(), Box<dyn Error>> {
     if !directory.is_dir() {
         return Err(format!("{} is not a directory", directory.display()).into());
     }
-    let mut session = Session::new(directory);
+    let mut session = Session::with_profile(directory, options.profile.unwrap_or_default());
     if let Some(path) = options.keys {
         let script = read_input(path, MAX_SCRIPT_BYTES)?;
         let keys = parse_scripted_keys(str::from_utf8(&script)?)?;
@@ -167,16 +183,26 @@ fn run(command: Command<'_>, out: &mut impl Write) -> Result<(), Box<dyn Error>>
             writeln!(out, "{USAGE}")?;
             return Ok(());
         }
-        Command::Inspect(path) | Command::Rows { path, .. } | Command::Navigate { path, .. } => {
-            path
-        }
+        Command::Inspect { path, .. }
+        | Command::Rows { path, .. }
+        | Command::Navigate { path, .. } => path,
         Command::Session(_) => unreachable!(),
     };
     let bytes = read_input(path, MAX_FILE_BYTES)?;
-    let table = Table::parse(&bytes)?;
+    let table = if matches!(
+        command,
+        Command::Inspect {
+            profile: Profile::Dbase2,
+            ..
+        }
+    ) {
+        dbase2::parse(&bytes)?
+    } else {
+        Table::parse(&bytes)?
+    };
 
     match command {
-        Command::Inspect(_) => inspect(&table, out)?,
+        Command::Inspect { .. } => inspect(&table, out)?,
         Command::Rows { hide_deleted, .. } => rows(&table, hide_deleted, out)?,
         Command::Navigate {
             script,
@@ -249,8 +275,12 @@ fn navigate(
 
 fn inspect(table: &Table<'_>, out: &mut impl Write) -> io::Result<()> {
     let [year, month, day] = table.update_date().0;
-    writeln!(out, "marker\t03")?;
-    writeln!(out, "updated-bytes\t{year}\t{month}\t{day}")?;
+    writeln!(out, "marker\t{:02X}", table.marker())?;
+    if table.marker() == 0x02 {
+        writeln!(out, "updated-bytes\t{month}\t{day}\t{year}")?;
+    } else {
+        writeln!(out, "updated-bytes\t{year}\t{month}\t{day}")?;
+    }
     writeln!(out, "records\t{}", table.record_count())?;
     writeln!(out, "record-width\t{}", table.record_width())?;
     for field in table.fields() {

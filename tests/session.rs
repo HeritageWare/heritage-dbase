@@ -310,7 +310,7 @@ fn quit_and_control_c_leave_the_loop_immediately() {
 }
 
 #[test]
-fn cli_replays_keys_and_rejects_the_unimplemented_profile() {
+fn cli_replays_dbase3_keys() {
     let exe = env!("CARGO_BIN_EXE_heritage-dbase");
     let output = Command::new(exe)
         .arg("--headless-keys")
@@ -335,17 +335,6 @@ fn cli_replays_keys_and_rejects_the_unimplemented_profile() {
     assert!(snapshot.contains("CAFé"));
     assert!(lines[..ROWS].iter().any(|line| line.trim_end() == "3"));
     assert!(snapshot.contains(". QUIT"));
-
-    let output = Command::new(exe)
-        .args(["run", "--profile", "dbase2"])
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
-    assert_eq!(
-        output.stderr,
-        b"heritage-dbase: The dBASE II DOS profile is not yet implemented.\n",
-    );
 }
 
 #[test]
