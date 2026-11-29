@@ -1,12 +1,14 @@
 use std::error::Error;
 use std::ffi::OsString;
-use std::fs::File;
-use std::io::{self, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
 use heritage_dbase::dbf::dbase3::{MAX_FILE_BYTES, Table};
+use heritage_dbase::read_input;
 use heritage_dbase::runtime::dbase3::{Command as Navigation, Position, WorkArea};
+use heritage_dbase::session::Session;
+use heritage_dos_console::{CrosstermBackend, HeadlessBackend, parse_scripted_keys};
 
 const USAGE: &str = "Usage:\n  heritage-dbase dbf inspect <file.dbf>\n  heritage-dbase dbf rows <file.dbf> [--deleted on|off]\n  heritage-dbase dbf navigate <file.dbf> <commands.prg> [--cursor]\n\nSupported profile: DOS dBASE III, non-memo DBF (0x03).";
 const MAX_SCRIPT_BYTES: usize = 16 * 1024;
@@ -14,6 +16,7 @@ const MAX_COMMANDS: usize = 256;
 
 enum Command<'a> {
     Help,
+    Session(SessionOptions<'a>),
     Inspect(&'a Path),
     Rows {
         path: &'a Path,
@@ -26,9 +29,21 @@ enum Command<'a> {
     },
 }
 
+#[derive(Clone, Copy)]
+enum Profile {
+    Dbase2,
+    Dbase3,
+}
+
+#[derive(Default)]
+struct SessionOptions<'a> {
+    profile: Option<Profile>,
+    directory: Option<&'a Path>,
+    keys: Option<&'a Path>,
+}
+
 fn parse_args(args: &[OsString]) -> Option<Command<'_>> {
     match args {
-        [] => Some(Command::Help),
         [arg] if arg == "--help" || arg == "-h" => Some(Command::Help),
         [dbf, inspect, path] if dbf == "dbf" && inspect == "inspect" => {
             Some(Command::Inspect(Path::new(path)))
@@ -66,8 +81,34 @@ fn parse_args(args: &[OsString]) -> Option<Command<'_>> {
                 show_cursor: true,
             })
         }
+        [] => Some(Command::Session(SessionOptions::default())),
+        [run, options @ ..] if run == "run" => parse_session_options(options),
+        [option, ..] if option == "--profile" || option == "--headless-keys" => {
+            parse_session_options(args)
+        }
         _ => None,
     }
+}
+
+fn parse_session_options(args: &[OsString]) -> Option<Command<'_>> {
+    let mut options = SessionOptions::default();
+    let mut args = args.iter();
+    while let Some(flag) = args.next() {
+        let value = args.next()?;
+        match flag.to_str()? {
+            "--profile" if options.profile.is_none() => {
+                options.profile = Some(match value.to_str()? {
+                    "dbase2" => Profile::Dbase2,
+                    "dbase3" => Profile::Dbase3,
+                    _ => return None,
+                });
+            }
+            "--dir" if options.directory.is_none() => options.directory = Some(Path::new(value)),
+            "--headless-keys" if options.keys.is_none() => options.keys = Some(Path::new(value)),
+            _ => return None,
+        }
+    }
+    Some(Command::Session(options))
 }
 
 fn main() -> ExitCode {
@@ -76,14 +117,48 @@ fn main() -> ExitCode {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
-    let mut out = BufWriter::new(io::stdout().lock());
-    match run(command, &mut out).and_then(|()| Ok(out.flush()?)) {
+    let result = match command {
+        Command::Session(options) => run_session(options),
+        _ => {
+            let mut out = BufWriter::new(io::stdout().lock());
+            run(command, &mut out).and_then(|()| Ok(out.flush()?))
+        }
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("heritage-dbase: {error}");
             ExitCode::FAILURE
         }
     }
+}
+
+fn run_session(options: SessionOptions<'_>) -> Result<(), Box<dyn Error>> {
+    if matches!(options.profile, Some(Profile::Dbase2)) {
+        return Err("The dBASE II DOS profile is not yet implemented.".into());
+    }
+    let directory = options
+        .directory
+        .unwrap_or_else(|| Path::new("."))
+        .canonicalize()?;
+    if !directory.is_dir() {
+        return Err(format!("{} is not a directory", directory.display()).into());
+    }
+    let mut session = Session::new(directory);
+    if let Some(path) = options.keys {
+        let script = read_input(path, MAX_SCRIPT_BYTES)?;
+        let keys = parse_scripted_keys(str::from_utf8(&script)?)?;
+        session.run(&mut HeadlessBackend::with_keys(keys))?;
+        writeln!(
+            io::stdout().lock(),
+            "{}",
+            session.buffer().render_snapshot()
+        )?;
+    } else {
+        let mut backend = CrosstermBackend::enter()?;
+        session.run(&mut backend)?;
+    }
+    Ok(())
 }
 
 fn run(command: Command<'_>, out: &mut impl Write) -> Result<(), Box<dyn Error>> {
@@ -95,6 +170,7 @@ fn run(command: Command<'_>, out: &mut impl Write) -> Result<(), Box<dyn Error>>
         Command::Inspect(path) | Command::Rows { path, .. } | Command::Navigate { path, .. } => {
             path
         }
+        Command::Session(_) => unreachable!(),
     };
     let bytes = read_input(path, MAX_FILE_BYTES)?;
     let table = Table::parse(&bytes)?;
@@ -107,30 +183,9 @@ fn run(command: Command<'_>, out: &mut impl Write) -> Result<(), Box<dyn Error>>
             show_cursor,
             ..
         } => navigate(&table, script, show_cursor, out)?,
-        Command::Help => unreachable!(),
+        Command::Help | Command::Session(_) => unreachable!(),
     }
     Ok(())
-}
-
-fn read_input(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
-    let metadata = path.metadata()?;
-    let invalid = || {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("input must be a regular file of at most {max_bytes} bytes"),
-        )
-    };
-    if !metadata.is_file() || metadata.len() > max_bytes as u64 {
-        return Err(invalid());
-    }
-    let mut bytes = Vec::new();
-    File::open(path)?
-        .take(max_bytes as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > max_bytes {
-        return Err(invalid());
-    }
-    Ok(bytes)
 }
 
 fn navigate(

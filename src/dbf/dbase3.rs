@@ -1,5 +1,6 @@
 //! Bounded reader for the non-memo, fixed-width DOS dBASE III DBF profile.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::ops::Range;
 
@@ -96,11 +97,16 @@ pub struct Table<'a> {
     record_width: usize,
     record_count: usize,
     fields: Vec<Field>,
-    area: RecordArea<'a>,
+    bytes: Cow<'a, [u8]>,
+    record_range: Range<usize>,
 }
 
 impl<'a> Table<'a> {
     pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
+        Self::parse_input(Cow::Borrowed(bytes))
+    }
+
+    fn parse_input(bytes: Cow<'a, [u8]>) -> Result<Self, Error> {
         if bytes.len() > MAX_FILE_BYTES {
             return Err(Error::Limit("64 MiB input size"));
         }
@@ -180,7 +186,8 @@ impl<'a> Table<'a> {
             record_width,
             record_count,
             fields,
-            area,
+            bytes,
+            record_range: header_width..record_end,
         })
     }
 
@@ -201,7 +208,13 @@ impl<'a> Table<'a> {
     }
 
     pub fn records(&self) -> impl ExactSizeIterator<Item = Record<'_>> + DoubleEndedIterator + '_ {
-        self.area.iter().enumerate().map(|(index, bytes)| Record {
+        let area = RecordArea::new(
+            &self.bytes[self.record_range.clone()],
+            self.record_width,
+            self.record_count,
+        )
+        .expect("validated record dimensions");
+        area.iter().enumerate().map(|(index, bytes)| Record {
             bytes,
             fields: &self.fields,
             number: index + 1,
@@ -211,6 +224,12 @@ impl<'a> Table<'a> {
     /// Look up a record by one-based physical number, including deleted rows.
     pub fn record(&self, number: usize) -> Option<Record<'_>> {
         self.records().nth(number.checked_sub(1)?)
+    }
+}
+
+impl Table<'static> {
+    pub(crate) fn parse_owned(bytes: Vec<u8>) -> Result<Self, Error> {
+        Self::parse_input(Cow::Owned(bytes))
     }
 }
 

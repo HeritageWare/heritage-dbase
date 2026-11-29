@@ -5,3 +5,5 @@
 Rebuild the fixture with `python3 fixtures/generate_demo.py` from the repository root. Reading the checked-in fixture with the Rust CLI requires no generator.
 
 `navigate.prg` is an independently authored Apache-2.0 script for `demo.dbf`. It exercises sequential and physical navigation across the fixture's deleted row, along with both navigation boundaries.
+
+`dot-prompt.keys` is an independently authored Apache-2.0 keyboard script for the 80×25 headless dot prompt. It opens and lists `demo.dbf`, moves to the last physical record, prints its number, and quits.

@@ -1,0 +1,532 @@
+//! Expressions accepted at the dBASE III dot prompt.
+
+use std::cmp::Ordering;
+use std::fmt;
+use std::iter::Peekable;
+
+use heritage_dos_console::{CodePage, decode_byte};
+
+use crate::dbf::dbase3::{Field, FieldType, Record};
+use crate::runtime::dbase3::Cursor;
+
+const SYNTAX: &str = "Syntax error";
+const TYPE: &str = "Data type mismatch";
+const MAX_EXPRESSION_TOKENS: usize = 256;
+
+#[derive(Debug)]
+pub(super) enum Value {
+    Text(String),
+    Number(f64),
+    Logical(bool),
+}
+
+impl Value {
+    pub(super) fn logical(self) -> Result<bool, &'static str> {
+        match self {
+            Self::Logical(value) => Ok(value),
+            _ => Err(TYPE),
+        }
+    }
+
+    fn number(self) -> Result<f64, &'static str> {
+        match self {
+            Self::Number(value) => Ok(value),
+            _ => Err(TYPE),
+        }
+    }
+
+    fn text(self) -> Result<String, &'static str> {
+        match self {
+            Self::Text(value) => Ok(value),
+            _ => Err(TYPE),
+        }
+    }
+}
+
+impl fmt::Display for Value {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Text(value) => output.write_str(value),
+            Self::Number(value) => value.fmt(output),
+            Self::Logical(true) => output.write_str(".T."),
+            Self::Logical(false) => output.write_str(".F."),
+        }
+    }
+}
+
+pub(super) struct Context<'a, 'data> {
+    pub record: Option<&'a Record<'data>>,
+    pub cursor: Option<Cursor>,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum Expression {
+    Text(String),
+    Number(f64),
+    Logical(bool),
+    Field(usize, FieldType),
+    Function(Function, Option<Box<Self>>),
+    Not(Box<Self>),
+    Signed { negate: bool, operand: Box<Self> },
+    Binary(Binary, Box<Self>, Box<Self>),
+}
+
+impl Expression {
+    pub(super) fn parse(source: &str, fields: &[Field]) -> Result<Self, &'static str> {
+        let mut tokens = Vec::new();
+        let mut lexer = Lexer(source);
+        while let Some(token) = lexer.next()? {
+            if tokens.len() == MAX_EXPRESSION_TOKENS {
+                return Err("Expression is too long");
+            }
+            tokens.push(token);
+        }
+        let mut parser = Parser {
+            fields,
+            tokens: tokens.into_iter().peekable(),
+        };
+        let expression = parser.expression(0)?;
+        if parser.tokens.next().is_some() {
+            return Err(SYNTAX);
+        }
+        Ok(expression)
+    }
+
+    pub(super) fn evaluate(&self, context: &Context<'_, '_>) -> Result<Value, &'static str> {
+        Ok(match self {
+            Self::Text(value) => Value::Text(value.clone()),
+            Self::Number(value) => Value::Number(*value),
+            Self::Logical(value) => Value::Logical(*value),
+            Self::Field(index, kind) => {
+                let record = context.record.ok_or("End of file encountered")?;
+                let value = record.values().nth(*index).expect("bound field index");
+                field_value(*kind, value)?
+            }
+            Self::Function(function, argument) => {
+                function.evaluate(argument.as_deref(), context)?
+            }
+            Self::Not(operand) => Value::Logical(!operand.evaluate(context)?.logical()?),
+            Self::Signed { negate, operand } => {
+                let value = operand.evaluate(context)?.number()?;
+                Value::Number(if *negate { -value } else { value })
+            }
+            Self::Binary(operator, left, right) => {
+                let left = left.evaluate(context)?;
+                match operator {
+                    Binary::And => {
+                        Value::Logical(left.logical()? && right.evaluate(context)?.logical()?)
+                    }
+                    Binary::Or => {
+                        Value::Logical(left.logical()? || right.evaluate(context)?.logical()?)
+                    }
+                    _ => operator.evaluate(left, right.evaluate(context)?)?,
+                }
+            }
+        })
+    }
+}
+
+fn field_value(kind: FieldType, bytes: &[u8]) -> Result<Value, &'static str> {
+    Ok(match kind {
+        FieldType::Character | FieldType::Date => Value::Text(decode_field(bytes)),
+        FieldType::Numeric => {
+            let text = str::from_utf8(bytes).map_err(|_| TYPE)?.trim_ascii();
+            let number = if text.is_empty() {
+                0.0
+            } else {
+                text.parse::<f64>().map_err(|_| TYPE)?
+            };
+            Value::Number(finite(number)?)
+        }
+        FieldType::Logical => Value::Logical(matches!(bytes[0], b'T' | b't' | b'Y' | b'y')),
+    })
+}
+
+pub(super) fn decode_field(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|&byte| match byte {
+            0 => ' ',
+            _ => decode_byte(CodePage::Cp437, byte),
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Function {
+    Recno,
+    RecCount,
+    Bof,
+    Eof,
+    Deleted,
+    Trim,
+    Upper,
+    Lower,
+}
+
+impl Function {
+    fn parse(name: &str) -> Result<Self, &'static str> {
+        match name.to_ascii_uppercase().as_str() {
+            "RECNO" => Ok(Self::Recno),
+            "RECCOUNT" => Ok(Self::RecCount),
+            "BOF" => Ok(Self::Bof),
+            "EOF" => Ok(Self::Eof),
+            "DELETED" => Ok(Self::Deleted),
+            "TRIM" => Ok(Self::Trim),
+            "UPPER" => Ok(Self::Upper),
+            "LOWER" => Ok(Self::Lower),
+            _ => Err("Function not found"),
+        }
+    }
+
+    fn takes_text(self) -> bool {
+        matches!(self, Self::Trim | Self::Upper | Self::Lower)
+    }
+
+    fn evaluate(
+        self,
+        argument: Option<&Expression>,
+        context: &Context<'_, '_>,
+    ) -> Result<Value, &'static str> {
+        if let Some(argument) = argument {
+            let text = argument.evaluate(context)?.text()?;
+            return Ok(Value::Text(match self {
+                Self::Trim => text.trim_end_matches(' ').to_owned(),
+                Self::Upper => text.to_uppercase(),
+                Self::Lower => text.to_lowercase(),
+                _ => unreachable!("validated function arguments"),
+            }));
+        }
+        let cursor = context.cursor.ok_or("No database in use")?;
+        Ok(match self {
+            Self::Recno => Value::Number(cursor.recno as f64),
+            Self::RecCount => Value::Number(context.count as f64),
+            Self::Bof => Value::Logical(cursor.bof),
+            Self::Eof => Value::Logical(cursor.eof),
+            Self::Deleted => Value::Logical(cursor.deleted),
+            _ => unreachable!("validated function arguments"),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Binary {
+    Or,
+    And,
+    Equal,
+    Unequal,
+    Less,
+    LessEqual,
+    Greater,
+    GreaterEqual,
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+}
+
+impl Binary {
+    fn precedence(self) -> u8 {
+        match self {
+            Self::Or => 1,
+            Self::And => 2,
+            Self::Equal
+            | Self::Unequal
+            | Self::Less
+            | Self::LessEqual
+            | Self::Greater
+            | Self::GreaterEqual => 4,
+            Self::Add | Self::Subtract => 5,
+            Self::Multiply | Self::Divide => 6,
+        }
+    }
+
+    fn evaluate(self, left: Value, right: Value) -> Result<Value, &'static str> {
+        match self {
+            Self::Add | Self::Subtract | Self::Multiply | Self::Divide => {
+                let left = left.number()?;
+                let right = right.number()?;
+                let value = match self {
+                    Self::Add => left + right,
+                    Self::Subtract => left - right,
+                    Self::Multiply => left * right,
+                    Self::Divide if right == 0.0 => return Err("Division by zero"),
+                    Self::Divide => left / right,
+                    _ => unreachable!(),
+                };
+                Ok(Value::Number(finite(value)?))
+            }
+            Self::Or | Self::And => unreachable!("logical operators short circuit"),
+            _ => {
+                let order = match (left, right) {
+                    (Value::Text(left), Value::Text(right)) => {
+                        left.trim_end_matches(' ').cmp(right.trim_end_matches(' '))
+                    }
+                    (Value::Number(left), Value::Number(right)) => {
+                        left.partial_cmp(&right).expect("finite numbers")
+                    }
+                    (Value::Logical(left), Value::Logical(right)) => left.cmp(&right),
+                    _ => return Err(TYPE),
+                };
+                Ok(Value::Logical(match self {
+                    Self::Equal => order == Ordering::Equal,
+                    Self::Unequal => order != Ordering::Equal,
+                    Self::Less => order == Ordering::Less,
+                    Self::LessEqual => order != Ordering::Greater,
+                    Self::Greater => order == Ordering::Greater,
+                    Self::GreaterEqual => order != Ordering::Less,
+                    _ => unreachable!(),
+                }))
+            }
+        }
+    }
+}
+
+fn finite(number: f64) -> Result<f64, &'static str> {
+    if number.is_finite() {
+        Ok(number)
+    } else {
+        Err("Numeric value out of range")
+    }
+}
+
+#[derive(Debug)]
+enum Token<'a> {
+    Text(String),
+    Number(f64),
+    Logical(bool),
+    Name(&'a str),
+    Open,
+    Close,
+    Not,
+    Operator(Binary),
+}
+
+struct Lexer<'a>(&'a str);
+
+impl<'a> Lexer<'a> {
+    fn next(&mut self) -> Result<Option<Token<'a>>, &'static str> {
+        self.0 = self.0.trim_start();
+        let Some(first) = self.0.chars().next() else {
+            return Ok(None);
+        };
+        let token = match first {
+            '\'' | '"' => self.quoted(first)?,
+            '.' if self
+                .0
+                .as_bytes()
+                .get(1)
+                .is_some_and(u8::is_ascii_alphabetic) =>
+            {
+                self.dotted()?
+            }
+            '0'..='9' | '.' => self.number()?,
+            'A'..='Z' | 'a'..='z' | '_' => {
+                let length = self
+                    .0
+                    .bytes()
+                    .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+                    .count();
+                Token::Name(self.take(length))
+            }
+            '(' | ')' => {
+                self.take(1);
+                if first == '(' {
+                    Token::Open
+                } else {
+                    Token::Close
+                }
+            }
+            _ => Token::Operator(self.operator()?),
+        };
+        Ok(Some(token))
+    }
+
+    fn take(&mut self, length: usize) -> &'a str {
+        let (token, rest) = self.0.split_at(length);
+        self.0 = rest;
+        token
+    }
+
+    fn quoted(&mut self, quote: char) -> Result<Token<'a>, &'static str> {
+        self.take(1);
+        let mut text = String::new();
+        loop {
+            let end = self.0.find(quote).ok_or(SYNTAX)?;
+            text.push_str(self.take(end));
+            self.take(1);
+            if !self.0.starts_with(quote) {
+                return Ok(Token::Text(text));
+            }
+            self.take(1);
+            text.push(quote);
+        }
+    }
+
+    fn dotted(&mut self) -> Result<Token<'a>, &'static str> {
+        let end = self.0[1..].find('.').ok_or(SYNTAX)? + 2;
+        let token = match self.take(end).to_ascii_uppercase().as_str() {
+            ".T." | ".TRUE." => Token::Logical(true),
+            ".F." | ".FALSE." => Token::Logical(false),
+            ".NOT." => Token::Not,
+            ".AND." => Token::Operator(Binary::And),
+            ".OR." => Token::Operator(Binary::Or),
+            _ => return Err(SYNTAX),
+        };
+        Ok(token)
+    }
+
+    fn number(&mut self) -> Result<Token<'a>, &'static str> {
+        let integer = self.0.bytes().take_while(u8::is_ascii_digit).count();
+        let mut length = integer;
+        if self.0.as_bytes().get(integer) == Some(&b'.')
+            && (integer == 0
+                || !self
+                    .0
+                    .as_bytes()
+                    .get(integer + 1)
+                    .is_some_and(u8::is_ascii_alphabetic))
+        {
+            length += 1 + self.0[integer + 1..]
+                .bytes()
+                .take_while(u8::is_ascii_digit)
+                .count();
+        }
+        let number = self.take(length).parse::<f64>().map_err(|_| SYNTAX)?;
+        Ok(Token::Number(finite(number)?))
+    }
+
+    fn operator(&mut self) -> Result<Binary, &'static str> {
+        let (operator, length) = match self.0.as_bytes() {
+            [b'<', b'>', ..] => (Binary::Unequal, 2),
+            [b'<', b'=', ..] => (Binary::LessEqual, 2),
+            [b'>', b'=', ..] => (Binary::GreaterEqual, 2),
+            [b'=', ..] => (Binary::Equal, 1),
+            [b'#', ..] => (Binary::Unequal, 1),
+            [b'<', ..] => (Binary::Less, 1),
+            [b'>', ..] => (Binary::Greater, 1),
+            [b'+', ..] => (Binary::Add, 1),
+            [b'-', ..] => (Binary::Subtract, 1),
+            [b'*', ..] => (Binary::Multiply, 1),
+            [b'/', ..] => (Binary::Divide, 1),
+            _ => return Err(SYNTAX),
+        };
+        self.take(length);
+        Ok(operator)
+    }
+}
+
+struct Parser<'a, 'field> {
+    fields: &'field [Field],
+    tokens: Peekable<std::vec::IntoIter<Token<'a>>>,
+}
+
+impl Parser<'_, '_> {
+    fn expression(&mut self, minimum: u8) -> Result<Expression, &'static str> {
+        let mut left = match self.tokens.next().ok_or(SYNTAX)? {
+            Token::Text(value) => Expression::Text(value),
+            Token::Number(value) => Expression::Number(value),
+            Token::Logical(value) => Expression::Logical(value),
+            Token::Name(name) => self.name(name)?,
+            Token::Open => {
+                let expression = self.expression(0)?;
+                self.close()?;
+                expression
+            }
+            Token::Not => Expression::Not(Box::new(self.expression(3)?)),
+            Token::Operator(operator @ (Binary::Add | Binary::Subtract)) => Expression::Signed {
+                negate: matches!(operator, Binary::Subtract),
+                operand: Box::new(self.expression(7)?),
+            },
+            _ => return Err(SYNTAX),
+        };
+        while let Some(&Token::Operator(operator)) = self.tokens.peek() {
+            let precedence = operator.precedence();
+            if precedence < minimum {
+                break;
+            }
+            self.tokens.next();
+            let right = self.expression(precedence + 1)?;
+            left = Expression::Binary(operator, Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn name(&mut self, name: &str) -> Result<Expression, &'static str> {
+        if matches!(self.tokens.peek(), Some(Token::Open)) {
+            self.tokens.next();
+            let function = Function::parse(name)?;
+            let argument = if function.takes_text() {
+                Some(Box::new(self.expression(0)?))
+            } else {
+                None
+            };
+            self.close()?;
+            return Ok(Expression::Function(function, argument));
+        }
+        self.fields
+            .iter()
+            .enumerate()
+            .find(|(_, field)| field.name().eq_ignore_ascii_case(name))
+            .map(|(index, field)| Expression::Field(index, field.kind()))
+            .ok_or("Variable not found")
+    }
+
+    fn close(&mut self) -> Result<(), &'static str> {
+        if matches!(self.tokens.next(), Some(Token::Close)) {
+            Ok(())
+        } else {
+            Err(SYNTAX)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn evaluate(source: &str) -> Result<String, &'static str> {
+        Expression::parse(source, &[])?
+            .evaluate(&Context {
+                record: None,
+                cursor: None,
+                count: 0,
+            })
+            .map(|value| value.to_string())
+    }
+
+    #[test]
+    fn operators_apply_precedence_and_preserve_literals() {
+        for (source, expected) in [
+            ("-2 * (3 + +4) + .5", "-13.5"),
+            ("3 <> 2 .AND. 3 # 2 .AND. 2 < 3 .AND. 3 > 2", ".T."),
+            (".NOT. 2 >= 3 .and. 2 <= 2 .or. .false.", ".T."),
+            (".F. .AND. 1/0 = 1", ".F."),
+            ("UPPER(TRIM('a''b  '))", "A'B"),
+            ("'BETA  ' = \"BETA\"", ".T."),
+        ] {
+            assert_eq!(evaluate(source), Ok(expected.to_owned()), "{source}");
+        }
+    }
+
+    #[test]
+    fn invalid_expressions_return_a_diagnostic() {
+        for (source, expected) in [
+            ("unknown", "Variable not found"),
+            ("unknown()", "Function not found"),
+            ("RECNO()", "No database in use"),
+            ("1/", "Syntax error"),
+            ("(1+2", "Syntax error"),
+            ("'unfinished", "Syntax error"),
+            ("TRIM()", "Syntax error"),
+            ("RECNO(2)", "Syntax error"),
+            ("LOWER(2)", "Data type mismatch"),
+            ("+'text'", "Data type mismatch"),
+            ("1/0", "Division by zero"),
+        ] {
+            assert_eq!(evaluate(source), Err(expected), "{source}");
+        }
+        assert_eq!(evaluate(&"+".repeat(257)), Err("Expression is too long"));
+    }
+}

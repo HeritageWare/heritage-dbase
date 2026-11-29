@@ -109,20 +109,40 @@ pub struct Cursor {
 }
 
 pub struct WorkArea<'table, 'data> {
-    table: &'table Table<'data>,
+    source: TableSource<'table, 'data>,
     position: Position,
     hide_deleted: bool,
 }
 
+enum TableSource<'table, 'data> {
+    Borrowed(&'table Table<'data>),
+    Owned(Table<'data>),
+}
+
 impl<'table, 'data> WorkArea<'table, 'data> {
     pub fn new(table: &'table Table<'data>) -> Self {
+        Self::open(TableSource::Borrowed(table), false)
+    }
+
+    fn open(source: TableSource<'table, 'data>, hide_deleted: bool) -> Self {
         let mut area = Self {
-            table,
+            source,
             position: Position::Empty,
-            hide_deleted: false,
+            hide_deleted,
         };
         area.move_to_edge(false);
         area
+    }
+
+    pub(crate) fn table(&self) -> &Table<'data> {
+        match &self.source {
+            TableSource::Borrowed(table) => table,
+            TableSource::Owned(table) => table,
+        }
+    }
+
+    pub(crate) fn is_visible(&self, record: &Record<'_>) -> bool {
+        !self.hide_deleted || !record.deleted()
     }
 
     pub fn position(&self) -> Position {
@@ -131,7 +151,7 @@ impl<'table, 'data> WorkArea<'table, 'data> {
 
     pub fn current(&self) -> Option<Record<'_>> {
         match self.position {
-            Position::Record(number) | Position::Bof(number) => self.table.record(number),
+            Position::Record(number) | Position::Bof(number) => self.table().record(number),
             Position::AfterLast | Position::Empty => None,
         }
     }
@@ -141,7 +161,7 @@ impl<'table, 'data> WorkArea<'table, 'data> {
         Cursor {
             recno: current
                 .as_ref()
-                .map_or(self.table.record_count() + 1, Record::number),
+                .map_or(self.table().record_count() + 1, Record::number),
             bof: self.position.bof(),
             eof: self.position.eof(),
             deleted: current.is_some_and(|record| record.deleted()),
@@ -153,7 +173,7 @@ impl<'table, 'data> WorkArea<'table, 'data> {
             Command::Top => self.move_to_edge(false),
             Command::Bottom => self.move_to_edge(true),
             Command::Go(number) => {
-                let count = self.table.record_count();
+                let count = self.table().record_count();
                 if number == 0 || number > count {
                     self.move_outside(number == 0);
                     return Err(Error::RecordOutOfRange(number));
@@ -178,7 +198,7 @@ impl<'table, 'data> WorkArea<'table, 'data> {
     }
 
     fn move_outside(&mut self, before_first: bool) {
-        self.position = if self.table.record_count() == 0 {
+        self.position = if self.table().record_count() == 0 {
             Position::Empty
         } else if before_first {
             Position::Bof(1)
@@ -187,33 +207,40 @@ impl<'table, 'data> WorkArea<'table, 'data> {
         };
     }
 
+    pub(crate) fn move_to_eof(&mut self) {
+        self.move_outside(false);
+    }
+
     fn move_to_edge(&mut self, bottom: bool) {
-        let mut records = self
-            .table
-            .records()
-            .filter(|record| !self.hide_deleted || !record.deleted());
-        let record = if bottom {
-            records.next_back()
-        } else {
-            records.next()
+        let number = {
+            let mut records = self
+                .table()
+                .records()
+                .filter(|record| self.is_visible(record));
+            let record = if bottom {
+                records.next_back()
+            } else {
+                records.next()
+            };
+            record.map(|record| record.number())
         };
-        self.position = match record {
-            Some(record) => Position::Record(record.number()),
-            None if !bottom && self.table.record_count() != 0 => Position::AfterLast,
+        self.position = match number {
+            Some(number) => Position::Record(number),
+            None if !bottom && self.table().record_count() != 0 => Position::AfterLast,
             None => Position::Empty,
         };
     }
 
     fn skip(&mut self, offset: i32) {
-        let size = self.table.record_count();
+        let size = self.table().record_count();
         let origin = match self.position {
             Position::Record(number) | Position::Bof(number) => number,
             Position::AfterLast => size + 1,
             Position::Empty => return,
         };
         let steps = offset.unsigned_abs() as usize;
-        let records = self.table.records();
-        let visible = |record: &Record<'_>| !self.hide_deleted || !record.deleted();
+        let records = self.table().records();
+        let visible = |record: &Record<'_>| self.is_visible(record);
         self.position = if offset > 0 {
             records
                 .skip(origin)
@@ -230,10 +257,16 @@ impl<'table, 'data> WorkArea<'table, 'data> {
         {
             Position::Record(record.number())
         } else {
-            self.table
+            self.table()
                 .records()
                 .find(visible)
                 .map_or(Position::Empty, |record| Position::Bof(record.number()))
         };
+    }
+}
+
+impl WorkArea<'static, 'static> {
+    pub(crate) fn from_owned(table: Table<'static>, hide_deleted: bool) -> Self {
+        Self::open(TableSource::Owned(table), hide_deleted)
     }
 }
