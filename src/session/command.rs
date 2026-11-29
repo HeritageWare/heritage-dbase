@@ -2,6 +2,8 @@
 
 use crate::runtime::dbase3::{Command as Navigation, Error as NavigationError};
 
+use super::expression::{Expression, quoted_text};
+
 pub(super) const SYNTAX: &str = "Syntax error";
 
 pub(super) enum Command<'a> {
@@ -9,6 +11,11 @@ pub(super) enum Command<'a> {
     Assist,
     Use(Option<(&'a str, Option<&'a str>)>),
     Create(&'a str),
+    EditReport {
+        name: &'a str,
+        create: bool,
+    },
+    Report(ReportForm<'a>),
     Append {
         blank: bool,
     },
@@ -30,6 +37,7 @@ pub(super) enum Command<'a> {
         file: &'a str,
     },
     SetIndex(Option<&'a str>),
+    SetRelation(Option<(&'a str, &'a str)>),
     Seek(&'a str),
     Modify(&'a str),
     Do(&'a str),
@@ -54,6 +62,16 @@ pub(super) enum Command<'a> {
     Quit,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ReportForm<'a> {
+    pub name: &'a str,
+    pub heading: Option<String>,
+    pub filter: Option<&'a str>,
+    pub plain: bool,
+    pub noeject: bool,
+    pub output: Option<&'a str>,
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Scope {
     Current,
@@ -74,7 +92,18 @@ impl<'a> Command<'a> {
             "SELECT" | "SELE" => Ok(Self::Select(required_filename(rest)?)),
             "ASSIST" | "ASSI" => no_operands(rest, Self::Assist),
             "USE" => Ok(Self::Use(use_operands(rest)?)),
-            "CREATE" | "CREA" => Ok(Self::Create(required_filename(rest)?)),
+            "CREATE" | "CREA" => {
+                let (kind, name) = word(rest);
+                if kind.eq_ignore_ascii_case("REPORT") && !name.is_empty() {
+                    Ok(Self::EditReport {
+                        name: required_filename(name)?,
+                        create: true,
+                    })
+                } else {
+                    Ok(Self::Create(required_filename(rest)?))
+                }
+            }
+            "REPORT" | "REPO" => Ok(Self::Report(report_form(rest)?)),
             "APPEND" | "APPE" if rest.eq_ignore_ascii_case("BLANK") => {
                 Ok(Self::Append { blank: true })
             }
@@ -94,6 +123,12 @@ impl<'a> Command<'a> {
             "SEEK" => Err(SYNTAX.into()),
             "MODIFY" | "MODI" => {
                 let (kind, name) = word(rest);
+                if kind.eq_ignore_ascii_case("REPORT") {
+                    return Ok(Self::EditReport {
+                        name: required_filename(name)?,
+                        create: false,
+                    });
+                }
                 if !kind.eq_ignore_ascii_case("COMMAND") && !kind.eq_ignore_ascii_case("COMM") {
                     return Err(SYNTAX.into());
                 }
@@ -126,8 +161,11 @@ impl<'a> Command<'a> {
                 | Self::Use(Some((_, Some(_))))
                 | Self::Index { .. }
                 | Self::SetIndex(_)
+                | Self::SetRelation(_)
                 | Self::Seek(_)
                 | Self::Modify(_)
+                | Self::EditReport { .. }
+                | Self::Report(_)
                 | Self::Do(_)
         )
     }
@@ -247,6 +285,15 @@ fn index(input: &str) -> Result<Command<'_>, String> {
 }
 
 fn split_keyword<'a>(source: &'a str, keyword: &str) -> Option<(&'a str, &'a str)> {
+    split_keywords(source, &[keyword], |_| true)
+        .map(|(expression, tail)| (expression, word(tail).1))
+}
+
+fn split_keywords<'a>(
+    source: &'a str,
+    keywords: &[&str],
+    valid_prefix: impl Fn(&str) -> bool,
+) -> Option<(&'a str, &'a str)> {
     let mut quote = None;
     let mut depth = 0usize;
     let mut boundary = true;
@@ -258,9 +305,14 @@ fn split_keyword<'a>(source: &'a str, keyword: &str) -> Option<(&'a str, &'a str
             (None, '(') => depth += 1,
             (None, ')') => depth = depth.saturating_sub(1),
             (None, _) if index > 0 && depth == 0 && boundary => {
-                let (candidate, remainder) = word(&source[index..]);
-                if candidate.eq_ignore_ascii_case(keyword) {
-                    return Some((source[..index].trim_end(), remainder));
+                let (candidate, _) = word(&source[index..]);
+                let prefix = source[..index].trim_end();
+                if keywords
+                    .iter()
+                    .any(|keyword| candidate.eq_ignore_ascii_case(keyword))
+                    && valid_prefix(prefix)
+                {
+                    return Some((prefix, &source[index..]));
                 }
             }
             _ => {}
@@ -281,24 +333,95 @@ fn navigation<'a>(line: &str) -> Result<Command<'a>, String> {
 
 fn setting(input: &str) -> Result<Command<'_>, String> {
     let (setting, value) = word(input);
-    if matches!(setting.to_ascii_uppercase().as_str(), "INDEX" | "INDE") {
-        let (keyword, name) = word(value);
+    let setting = setting.to_ascii_uppercase();
+    if matches!(setting.as_str(), "INDEX" | "INDE" | "RELATION" | "RELA") {
+        let (keyword, source) = word(value);
         if !keyword.eq_ignore_ascii_case("TO") {
             return Err(SYNTAX.into());
         }
-        return Ok(Command::SetIndex(filename(name)?));
+        if matches!(setting.as_str(), "INDEX" | "INDE") {
+            return Ok(Command::SetIndex(filename(source)?));
+        }
+        if source.is_empty() {
+            return Ok(Command::SetRelation(None));
+        }
+        let (expression, alias) = split_keyword(source, "INTO").ok_or(SYNTAX)?;
+        return Ok(Command::SetRelation(Some((
+            expression,
+            required_filename(alias)?,
+        ))));
     }
     let enabled = match value.to_ascii_uppercase().as_str() {
         "ON" => true,
         "OFF" => false,
         _ => return Err(SYNTAX.to_owned()),
     };
-    match setting.to_ascii_uppercase().as_str() {
+    match setting.as_str() {
         "DELETED" | "DELE" => Ok(Command::Navigate(Navigation::SetDeleted(enabled))),
         "STATUS" | "STAT" => Ok(Command::SetStatus(enabled)),
         "HEADING" | "HEAD" => Ok(Command::SetHeading(enabled)),
         _ => Err(SYNTAX.to_owned()),
     }
+}
+
+fn report_form(input: &str) -> Result<ReportForm<'_>, &'static str> {
+    let (keyword, rest) = word(input);
+    if !keyword.eq_ignore_ascii_case("FORM") {
+        return Err(SYNTAX);
+    }
+    let (name, mut rest) = filename_prefix(rest)?;
+    let mut report = ReportForm {
+        name,
+        heading: None,
+        filter: None,
+        plain: false,
+        noeject: false,
+        output: None,
+    };
+    while !rest.is_empty() {
+        let (keyword, operand) = word(rest);
+        rest = match keyword.to_ascii_uppercase().as_str() {
+            "HEADING" if report.heading.is_none() => {
+                let (heading, tail) = if operand.starts_with(['\'', '"']) {
+                    quoted_text(operand)?
+                } else {
+                    let (heading, tail) = filename_prefix(operand)?;
+                    (heading.to_owned(), tail)
+                };
+                report.heading = Some(heading);
+                tail
+            }
+            "FOR" if report.filter.is_none() && !operand.is_empty() => {
+                let (filter, tail) = split_keywords(
+                    operand,
+                    &["HEADING", "FOR", "PLAIN", "NOEJECT", "TO"],
+                    |source| Expression::validate_syntax(source).is_ok(),
+                )
+                .unwrap_or((operand, ""));
+                report.filter = Some(filter);
+                tail
+            }
+            "PLAIN" if !report.plain => {
+                report.plain = true;
+                operand
+            }
+            "NOEJECT" if !report.noeject => {
+                report.noeject = true;
+                operand
+            }
+            "TO" if report.output.is_none() => {
+                let (kind, operand) = word(operand);
+                if !kind.eq_ignore_ascii_case("FILE") {
+                    return Err(SYNTAX);
+                }
+                let (name, tail) = filename_prefix(operand)?;
+                report.output = Some(name);
+                tail
+            }
+            _ => return Err(SYNTAX),
+        };
+    }
+    Ok(report)
 }
 
 fn list(input: &str) -> Result<Command<'_>, &'static str> {
@@ -366,5 +489,66 @@ fn filter(input: &str) -> Result<Option<&str>, &'static str> {
         Ok(Some(rest))
     } else {
         Err(SYNTAX)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relation_grammar_distinguishes_into_in_quotes_and_dbase3_commands() {
+        let command = Command::parse("SET RELA TO TRIM('look INTO this') INTO CHILD").unwrap();
+        assert!(command.requires_dbase3());
+        assert!(matches!(
+            command,
+            Command::SetRelation(Some(("TRIM('look INTO this')", "CHILD")))
+        ));
+        assert!(matches!(
+            Command::parse("SET RELATION TO"),
+            Ok(Command::SetRelation(None))
+        ));
+        for invalid in [
+            "SET RELATION",
+            "SET RELATION TO INTO CHILD",
+            "SET RELATION TO ID INTO",
+            "SET RELATION TO ID INTO CHILD EXTRA",
+        ] {
+            assert!(Command::parse(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn report_grammar_handles_quoted_text_and_keywords_inside_filters() {
+        assert_eq!(
+            report_form(
+                "FORM 'My Report' HEADING 'It''s July' FOR AMOUNT > PLAIN .AND. TRIM(NAME) = 'TO FILE' PLAIN NOEJECT TO FILE 'My Output.txt'"
+            ),
+            Ok(ReportForm {
+                name: "My Report",
+                heading: Some("It's July".to_owned()),
+                filter: Some("AMOUNT > PLAIN .AND. TRIM(NAME) = 'TO FILE'"),
+                plain: true,
+                noeject: true,
+                output: Some("My Output.txt"),
+            })
+        );
+        assert_eq!(
+            report_form("FORM sales HEADING ''")
+                .unwrap()
+                .heading
+                .as_deref(),
+            Some("")
+        );
+        for invalid in [
+            "FORM",
+            "FORM SALES HEADING",
+            "FORM SALES PLAIN PLAIN",
+            "FORM SALES TO PRINTER",
+            "FORM SALES TO FILE",
+            "FORM SALES FOR",
+        ] {
+            assert_eq!(report_form(invalid), Err(SYNTAX), "{invalid}");
+        }
     }
 }

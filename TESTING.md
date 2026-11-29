@@ -4,8 +4,8 @@ Run from the repository root with the pinned Rust toolchain.
 
 ```sh
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 ```
 
 The tests exercise byte preservation, ordered active and deleted records, malformed table data, and the command-line output. [Fixture provenance](fixtures/README.md)
@@ -56,3 +56,20 @@ cargo test --locked --lib
 For interactive testing, follow the [memo and work area walkthroughs](README.md#dbase-iii-memos-and-work-areas), the [ASSIST walkthrough](README.md#dbase-iii-assist), and the [DOS dBASE II walkthrough](README.md#dos-dbase-ii).
 
 These cases provide `implemented-unverified` evidence. Original menu fidelity, bidirectional compatibility with DOS programs, and recovery after process termination between file replacements remain unverified. See the [remaining limits](README.md#remaining-limits).
+
+## Stage 3E
+
+```sh
+cargo test --locked --test stage3e
+cargo test --locked --lib session::command::tests
+cargo test --locked --lib session::report::tests
+cargo test --locked --test stage2d
+```
+
+| Target | Synthetic coverage |
+| --- | --- |
+| DOS dBASE III 1.00 relations | Builds a numeric NDX for a synthetic child DBF, attaches it with `USE CUSTOMERS INDEX BYID`, and verifies `LIST`, `DISPLAY`, `?`, navigation, `SEEK`, `LOCATE` and `CONTINUE`. Tests cover active status, unmatched keys and EOF, physical record numbers, chains, cycle rejection and clearing a relation. |
+| DOS dBASE III 1.00 reports | Replays `CREATE REPORT` and `MODIFY REPORT` in the 80×25 editor, exercises Ctrl+W and Esc, and checks exact CP437 report bytes, headings, index order, deletion filtering, related columns, totals, `FOR`, `PLAIN` and `NOEJECT`. Checks screen page advancement and preservation of an existing export when a filter fails. |
+| DOS dBASE III 1.00 ASSIST and DOS dBASE II | Runs both report menu actions through ASSIST. Verifies that the dBASE II command dispatcher rejects the dBASE III additions and that the existing dBASE II CLI round trip still passes. |
+
+The tests generate independently authored order and customer records in temporary directories. They provide `implemented-unverified` evidence. Follow the interactive [relations and reports walkthrough](README.md#dbase-iii-relations-and-reports) to reproduce the workflow. The original DOS report definition format, screen behavior and printer output require separate verification. [Remaining limits](README.md#remaining-limits)

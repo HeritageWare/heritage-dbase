@@ -1,5 +1,7 @@
 //! Full-screen structure, record and command-file editors.
 
+mod report;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -15,6 +17,7 @@ use super::{
     Profile,
     expression::{decode_memo, display_field},
 };
+pub(super) use report::ReportEditor;
 
 const NORMAL: Attr = Attr::new(Color::LightGray, Color::Blue);
 const TITLE: Attr = Attr::new(Color::White, Color::Blue);
@@ -36,6 +39,7 @@ pub(super) enum Editor {
     Create(Structure),
     Records(Records),
     Program(Program),
+    Report(ReportEditor),
 }
 
 pub(super) struct FullScreen {
@@ -83,6 +87,10 @@ impl FullScreen {
                 editor.draw(frame);
                 "Arrows Move  Enter New line  Ctrl+W Save  Esc Cancel"
             }
+            Editor::Report(editor) => {
+                editor.draw(frame);
+                "Enter/Tab Next  Up/Down Column  Ctrl+W Save  Esc Cancel"
+            }
         };
         if let Some(error) = &self.error {
             write(frame, ROWS - 3, 2, COLS - 4, error, ERROR);
@@ -124,6 +132,7 @@ impl FullScreen {
             Editor::Create(editor) => return editor.key(key.code),
             Editor::Records(editor) => editor.key(key, area.expect("record editor has a table")),
             Editor::Program(editor) => editor.key(key.code),
+            Editor::Report(editor) => editor.key(key.code),
         }
         Action::Stay
     }

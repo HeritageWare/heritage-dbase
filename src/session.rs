@@ -7,6 +7,8 @@ mod files;
 mod fullscreen;
 mod index;
 mod program;
+mod relation;
+mod report;
 mod screen;
 mod write;
 
@@ -19,12 +21,13 @@ use heritage_dos_console::{ConsoleBackend, KeyCode, KeyEvent, ScreenBuffer};
 use crate::dbf::dbase2;
 use crate::dbf::dbase3::{Field, FieldType, MAX_FILE_BYTES, Record, Table};
 use crate::read_input;
-use crate::runtime::dbase3::{Command as Navigation, Cursor, WorkArea};
+use crate::runtime::dbase3::{Command as Navigation, Cursor, Position, WorkArea};
 use assist::Assist;
 use command::{Command, Scope};
 use expression::{Context, Expression, Value, decode_field, display_field, field_value};
 use fullscreen::{Action, FullScreen, RecordMode};
 use program::Operation;
+use relation::Relation;
 use screen::{Editor, Screen};
 use write::ActiveIndex;
 
@@ -41,6 +44,8 @@ const HELP: &[&str] = &[
     "INDEX ON expr TO file   USE table INDEX file   SET INDEX TO [file]",
     "SEEK expr   ? FOUND()   MODIFY COMMAND file   DO file",
     "SELECT n | A..J | alias   ? ALIAS()   ASSIST (F2)",
+    "SET RELATION TO [expr INTO alias]   CREATE | MODIFY REPORT name",
+    "REPORT FORM name [HEADING text] [FOR expr] [PLAIN] [NOEJECT] [TO FILE file]",
     "DIR   CLEAR   HELP   QUIT",
 ];
 
@@ -73,6 +78,7 @@ struct AreaState {
     table: Option<OpenTable>,
     locate: Option<Expression>,
     found: bool,
+    relation: Option<Relation>,
 }
 
 /// A DOS session with a selected work area.
@@ -83,6 +89,7 @@ pub struct Session {
     selected: usize,
     assist: Option<Assist>,
     fullscreen: Option<FullScreen>,
+    report_output: Option<report::Output>,
     programs: Vec<program::Program>,
     program_steps: usize,
     hide_deleted: bool,
@@ -114,6 +121,7 @@ impl Session {
             selected: 0,
             assist: None,
             fullscreen: None,
+            report_output: None,
             programs: Vec::new(),
             program_steps: 0,
             hide_deleted: false,
@@ -143,6 +151,7 @@ impl Session {
         self.fullscreen
             .as_ref()
             .map(|screen| &screen.buffer)
+            .or_else(|| self.report_output.as_ref().map(|report| &report.buffer))
             .or_else(|| self.assist.as_ref().map(|menu| &menu.buffer))
             .unwrap_or(&self.screen.buffer)
     }
@@ -163,6 +172,10 @@ impl Session {
                         self.fullscreen = Some(screen);
                     }
                 },
+            }
+        } else if let Some(report) = &mut self.report_output {
+            if report.key(key) {
+                self.report_output = None;
             }
         } else if let Some(menu) = &mut self.assist {
             match menu.key(key) {
@@ -193,11 +206,15 @@ impl Session {
 
     fn finish(&mut self) {
         self.assist = None;
+        self.report_output = None;
         self.finished = true;
         self.screen.buffer.set_cursor_visible(false);
     }
 
     fn refresh_prompt(&mut self) {
+        if self.report_output.is_some() {
+            return;
+        }
         if let Some(screen) = &mut self.fullscreen {
             screen.draw(
                 self.areas[self.selected]
@@ -249,6 +266,8 @@ impl Session {
             Command::Assist => self.assist = Some(Assist::new()),
             Command::Use(name) => self.use_table(name)?,
             Command::Create(name) => self.create(name)?,
+            Command::EditReport { name, create } => self.edit_report(name, create)?,
+            Command::Report(form) => self.run_report(form)?,
             Command::Append { blank: true } => self.append_blank()?,
             Command::Append { blank: false } => self.open_records(RecordMode::Append, None)?,
             Command::Edit(number) => self.open_records(RecordMode::Edit, number)?,
@@ -266,6 +285,7 @@ impl Session {
             Command::Pack => self.pack()?,
             Command::Index { expression, file } => self.create_index(expression, file)?,
             Command::SetIndex(name) => self.set_index(name)?,
+            Command::SetRelation(relation) => self.set_relation(relation)?,
             Command::Seek(value) => self.seek(value)?,
             Command::Modify(name) => self.modify(name)?,
             Command::Do(name) => self.open_program(name)?,
@@ -281,11 +301,13 @@ impl Session {
                         .map_err(|error| error.to_string())?;
                 }
                 self.hide_deleted = enabled;
+                self.sync_relation()?;
             }
             Command::Navigate(movement) => {
-                self.area_mut()?
-                    .execute(movement)
-                    .map_err(|error| error.to_string())?;
+                let result = self.area_mut()?.execute(movement);
+                let related = self.sync_relation();
+                result.map_err(|error| error.to_string())?;
+                related?;
             }
             Command::SetStatus(enabled) => self.screen.set_status(enabled),
             Command::SetHeading(enabled) => self.heading = enabled,
@@ -387,11 +409,24 @@ impl Session {
         } else {
             None
         };
+        self.replace_area(table);
+        Ok(())
+    }
+
+    fn replace_area(&mut self, table: Option<OpenTable>) {
         self.areas[self.selected] = AreaState {
             table,
             ..AreaState::default()
         };
-        Ok(())
+        for area in &mut self.areas {
+            if area
+                .relation
+                .as_ref()
+                .is_some_and(|relation| relation.target == self.selected)
+            {
+                area.relation = None;
+            }
+        }
     }
 
     fn ensure_available(&self, open: &OpenTable) -> Result<(), &'static str> {
@@ -430,7 +465,11 @@ impl Session {
     }
 
     fn run_programs(&mut self) {
-        while !self.finished && self.fullscreen.is_none() && self.assist.is_none() {
+        while !self.finished
+            && self.fullscreen.is_none()
+            && self.report_output.is_none()
+            && self.assist.is_none()
+        {
             let Some(frame) = self.programs.last_mut() else {
                 break;
             };
@@ -524,7 +563,7 @@ impl Session {
             .filter(|record| physical || area.is_visible(record))
             .take(limit);
         for record in records {
-            let context = work.record_context(&record);
+            let context = work.scan_context(&record)?;
             if matches_filter(filter.as_ref(), &context)? {
                 let row = match &columns {
                     Some(columns) => projected_row(columns, &context, &record, off)?,
@@ -548,7 +587,7 @@ impl Session {
             }
             Scope::Current => {}
         }
-        Ok(())
+        self.sync_relation()
     }
 
     fn structure(&mut self) -> Result<(), &'static str> {
@@ -598,6 +637,16 @@ impl Session {
                 logical(bof),
                 logical(eof),
             ));
+            if let Some(relation) = &self.areas[selected].relation {
+                let target = self.areas[relation.target]
+                    .table
+                    .as_ref()
+                    .expect("related table");
+                self.screen.line(&format!(
+                    "SET RELATION TO {} INTO {}",
+                    relation.source, target.alias
+                ));
+            }
         } else {
             self.screen.line(NO_TABLE);
         }
@@ -620,6 +669,7 @@ impl Session {
             area.move_to_eof();
             self.screen.line("No record found");
         }
+        self.sync_relation()?;
         Ok(())
     }
 
@@ -632,7 +682,7 @@ impl Session {
             .transpose()?;
         let mut matches = 0;
         for record in table.records().filter(|record| area.is_visible(record)) {
-            if matches_filter(filter.as_ref(), &work.record_context(&record))? {
+            if matches_filter(filter.as_ref(), &work.scan_context(&record)?)? {
                 matches += 1;
             }
         }
@@ -697,7 +747,7 @@ fn find(
         .skip(skip)
         .filter(|record| area.is_visible(record))
     {
-        if matches_filter(Some(expression), &work.record_context(&record))? {
+        if matches_filter(Some(expression), &work.scan_context(&record)?)? {
             return Ok(Some(record.number()));
         }
     }
@@ -718,11 +768,16 @@ fn matches_filter(
 struct WorkAreas<'a> {
     areas: &'a [AreaState; WORK_AREA_COUNT],
     selected: usize,
+    positions: [Option<Position>; WORK_AREA_COUNT],
 }
 
 impl<'a> WorkAreas<'a> {
     fn new(areas: &'a [AreaState; WORK_AREA_COUNT], selected: usize) -> Self {
-        Self { areas, selected }
+        Self {
+            areas,
+            selected,
+            positions: [None; WORK_AREA_COUNT],
+        }
     }
 
     fn open(self) -> Option<&'a OpenTable> {
@@ -733,12 +788,11 @@ impl<'a> WorkAreas<'a> {
         self.open().map_or("", |table| &table.alias)
     }
 
-    fn qualified(
+    fn qualified_field(
         self,
         alias: &str,
         name: &str,
-        record: Option<&Record<'_>>,
-    ) -> Result<Value, &'static str> {
+    ) -> Result<(usize, usize, &'a Field), &'static str> {
         let selected = area_number(self.areas, alias)?;
         let table = self.areas[selected].table.as_ref().ok_or(NO_TABLE)?;
         let (index, field) = table
@@ -749,6 +803,16 @@ impl<'a> WorkAreas<'a> {
             .enumerate()
             .find(|(_, field)| field.name().eq_ignore_ascii_case(name))
             .ok_or("Variable not found")?;
+        Ok((selected, index, field))
+    }
+
+    fn qualified(
+        self,
+        alias: &str,
+        name: &str,
+        record: Option<&Record<'_>>,
+    ) -> Result<Value, &'static str> {
+        let (selected, index, field) = self.qualified_field(alias, name)?;
         if selected == self.selected {
             field_value(
                 field.kind(),
@@ -756,8 +820,26 @@ impl<'a> WorkAreas<'a> {
                 index,
             )
         } else {
-            let record = table.area.current().ok_or("End of file encountered")?;
-            field_value(field.kind(), &record, index)
+            let table = self.areas[selected]
+                .table
+                .as_ref()
+                .expect("qualified field has a table");
+            let record = match self.positions[selected] {
+                Some(Position::Record(number)) => table.area.table().record(number),
+                Some(_) => None,
+                None => table.area.current(),
+            };
+            match record {
+                Some(record) => field_value(field.kind(), &record, index),
+                None if self.related_areas().any(|target| target == selected) => {
+                    Ok(match field.kind() {
+                        FieldType::Numeric => Value::Number(0.0),
+                        FieldType::Logical => Value::Logical(false),
+                        _ => Value::Text(String::new()),
+                    })
+                }
+                None => Err("End of file encountered"),
+            }
         }
     }
 

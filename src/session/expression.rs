@@ -79,6 +79,14 @@ pub(super) enum Expression {
 
 impl Expression {
     pub(super) fn parse(source: &str, fields: &[Field]) -> Result<Self, &'static str> {
+        Self::parse_with_fields(source, Some(fields))
+    }
+
+    pub(super) fn validate_syntax(source: &str) -> Result<(), &'static str> {
+        Self::parse_with_fields(source, None).map(|_| ())
+    }
+
+    fn parse_with_fields(source: &str, fields: Option<&[Field]>) -> Result<Self, &'static str> {
         let mut parser = Parser::new(source, fields)?;
         let expression = parser.expression(0)?;
         if parser.tokens.next().is_some() {
@@ -91,7 +99,7 @@ impl Expression {
         source: &'a str,
         fields: &[Field],
     ) -> Result<Vec<(&'a str, Self)>, &'static str> {
-        let mut parser = Parser::new(source, fields)?;
+        let mut parser = Parser::new(source, Some(fields))?;
         let mut columns = Vec::new();
         let mut start = 0;
         loop {
@@ -145,6 +153,22 @@ impl Expression {
             }
         })
     }
+}
+
+pub(super) fn quoted_text(input: &str) -> Result<(String, &str), &'static str> {
+    let quote = input
+        .chars()
+        .next()
+        .filter(|ch| matches!(ch, '\'' | '"'))
+        .ok_or(SYNTAX)?;
+    let mut lexer = Lexer(input, input.len());
+    let Token::Text(text) = lexer.quoted(quote)? else {
+        unreachable!("quoted token")
+    };
+    if !lexer.0.is_empty() && !lexer.0.starts_with(char::is_whitespace) {
+        return Err(SYNTAX);
+    }
+    Ok((text, lexer.0.trim_start()))
 }
 
 pub(super) fn field_value(
@@ -493,12 +517,12 @@ impl<'a> Lexer<'a> {
 }
 
 struct Parser<'a, 'field> {
-    fields: &'field [Field],
+    fields: Option<&'field [Field]>,
     tokens: Peekable<std::vec::IntoIter<Token<'a>>>,
 }
 
 impl<'a, 'field> Parser<'a, 'field> {
-    fn new(source: &'a str, fields: &'field [Field]) -> Result<Self, &'static str> {
+    fn new(source: &'a str, fields: Option<&'field [Field]>) -> Result<Self, &'static str> {
         let mut tokens = Vec::new();
         let mut lexer = Lexer(source, source.len());
         while let Some(token) = lexer.next()? {
@@ -565,7 +589,10 @@ impl<'a, 'field> Parser<'a, 'field> {
             self.close()?;
             return Ok(Expression::Function(function, argument));
         }
-        self.fields
+        let Some(fields) = self.fields else {
+            return Ok(Expression::Field(0, FieldType::Character));
+        };
+        fields
             .iter()
             .enumerate()
             .find(|(_, field)| field.name().eq_ignore_ascii_case(name))

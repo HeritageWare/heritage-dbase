@@ -39,7 +39,10 @@ const MENUS: &[Menu] = &[
     },
     Menu {
         title: "Create",
-        items: &[Prompt("Database file (Create)", "CREATE ")],
+        items: &[
+            Prompt("Database file (Create)", "CREATE "),
+            Prompt("Report", "CREATE REPORT "),
+        ],
     },
     Menu {
         title: "Update",
@@ -59,7 +62,11 @@ const MENUS: &[Menu] = &[
     },
     Menu {
         title: "Retrieve",
-        items: &[Run("List", "LIST"), Run("Display", "DISPLAY")],
+        items: &[
+            Run("List", "LIST"),
+            Run("Display", "DISPLAY"),
+            Prompt("Report", "REPORT FORM "),
+        ],
     },
     Menu {
         title: "Organize",

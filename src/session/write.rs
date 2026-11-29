@@ -14,9 +14,7 @@ use super::expression::{Expression, Value};
 use super::files::{self, StagedFile};
 use super::fullscreen::{self, FullScreen, RecordMode, Records};
 use super::index::Index;
-use super::{
-    AreaState, NO_TABLE, OpenTable, Profile, Session, WorkAreas, area_number, matches_filter,
-};
+use super::{NO_TABLE, OpenTable, Profile, Session, WorkAreas, area_number, matches_filter};
 
 pub(super) struct ActiveIndex {
     path: PathBuf,
@@ -75,6 +73,16 @@ impl OpenTable {
         }
         self.index = index;
     }
+
+    pub(super) fn seek_key(&self, value: Value) -> Result<Option<usize>, &'static str> {
+        let active = self.index.as_ref().ok_or("No index in use")?;
+        active.index.seek(value, |number| {
+            self.area
+                .table()
+                .record(number)
+                .is_some_and(|record| self.area.is_visible(&record))
+        })
+    }
 }
 
 impl Session {
@@ -103,12 +111,10 @@ impl Session {
                     OpenTable::new(structure.path.clone(), path, table, None, self.hide_deleted);
                 self.ensure_available(&open)?;
                 open.memo_path = create_table(&open.dbf_path, open.area.table())?;
-                self.areas[self.selected] = AreaState {
-                    table: Some(open),
-                    ..AreaState::default()
-                };
+                self.replace_area(Some(open));
                 Ok(())
             }
+            fullscreen::Editor::Report(editor) => self.save_report(editor),
             fullscreen::Editor::Records(records) => self.save_records(records),
             fullscreen::Editor::Program(program) => {
                 let bytes = program.bytes()?;
@@ -383,6 +389,7 @@ impl Session {
         }
         open.attach(Some(ActiveIndex { path, index }));
         self.reset_search();
+        self.sync_relation()?;
         Ok(())
     }
 
@@ -393,19 +400,16 @@ impl Session {
             .transpose()?;
         open.attach(index);
         self.reset_search();
+        self.sync_relation()?;
         Ok(())
     }
 
     pub(super) fn seek(&mut self, source: &str) -> Result<(), String> {
         let open = self.areas[self.selected].table.as_ref().ok_or(NO_TABLE)?;
-        let active = open.index.as_ref().ok_or("No index in use")?;
-        let value = self.evaluate(source)?;
-        let found = active.index.seek(value, |number| {
-            open.area
-                .table()
-                .record(number)
-                .is_some_and(|record| open.area.is_visible(&record))
-        })?;
+        if open.index.is_none() {
+            return Err("No index in use".into());
+        }
+        let found = open.seek_key(self.evaluate(source)?)?;
         self.place_locate(found)
     }
 
@@ -522,7 +526,7 @@ fn current_record(area: &WorkArea<'_, '_>, number: Option<usize>) -> Result<usiz
     }
 }
 
-fn output_path(path: &Path, extension: &str) -> io::Result<(PathBuf, bool)> {
+pub(super) fn output_path(path: &Path, extension: &str) -> io::Result<(PathBuf, bool)> {
     match files::resolve(path) {
         Ok(path) => {
             let path = path.canonicalize()?;
@@ -547,7 +551,7 @@ fn output_path(path: &Path, extension: &str) -> io::Result<(PathBuf, bool)> {
     }
 }
 
-fn ensure_new(path: &Path) -> io::Result<()> {
+pub(super) fn ensure_new(path: &Path) -> io::Result<()> {
     match files::resolve(path) {
         Ok(_) => Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -558,7 +562,7 @@ fn ensure_new(path: &Path) -> io::Result<()> {
     }
 }
 
-fn lock_file(
+pub(super) fn lock_file(
     path: &Path,
     lock: impl FnOnce(&File) -> Result<(), std::fs::TryLockError>,
 ) -> io::Result<File> {
@@ -579,7 +583,7 @@ fn lock_file(
     Ok(file)
 }
 
-fn lock_snapshot(path: &Path, original: &[u8], max_bytes: usize) -> io::Result<File> {
+pub(super) fn lock_snapshot(path: &Path, original: &[u8], max_bytes: usize) -> io::Result<File> {
     let file = lock_file(path, File::try_lock)?;
     check_snapshot(path, original, max_bytes)?;
     Ok(file)
@@ -592,7 +596,7 @@ fn check_snapshot(path: &Path, original: &[u8], max_bytes: usize) -> io::Result<
     Ok(())
 }
 
-fn io_error(error: io::Error) -> String {
+pub(super) fn io_error(error: io::Error) -> String {
     error.to_string()
 }
 

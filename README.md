@@ -48,7 +48,10 @@ Use Left, Right, Home, End, Backspace, and Delete to edit and Up or Down to reca
 | `REPLACE field WITH expr [FOR expr]` | Writes the expression result to the current record or to visible records matching the filter. Enter dates as `YYYYMMDD` in a form or use a quoted date with `REPLACE`. |
 | `PACK` | Removes marked records, renumbers surviving records, compacts DBT memo blocks and rebuilds the active index. |
 | `INDEX ON expr TO file[.ndx]`, `SET INDEX TO [file[.ndx]]` | Creates and activates an NDX index or attaches an existing one. Omit the filename from `SET INDEX TO` to return to physical order. |
+| `SET RELATION TO [expr INTO alias]` | Links the current work area to an open child area. Enter `SET RELATION TO` to clear the link. `DISPLAY STATUS [area]` shows the active relation. |
 | `SEEK expr`, `? expr` | Seeks a numeric key or character prefix in the active index, or prints an expression result. `FOUND()` reports the result of the last `SEEK`, `LOCATE` or `CONTINUE`. |
+| `CREATE REPORT name`, `MODIFY REPORT name` | Opens the 80×25 report definition editor. Ctrl+W saves the `.frm` and Esc cancels. |
+| `REPORT FORM name [HEADING text] [FOR expr] [PLAIN] [NOEJECT] [TO FILE file]` | Runs a saved report in the active work area with optional row filtering, heading override and text export. |
 | `MODIFY COMMAND file[.prg]`, `DO file[.prg]` | Edits and runs a PRG. Use arrows, Enter and Backspace to edit, Ctrl+W to save as CP437 with DOS line endings, or Esc to cancel. |
 | `ASSIST` or F2 | Opens the dBASE III pull-down menu. Esc returns to the dot prompt. |
 | `DIR`, `CLEAR`, `HELP`, `QUIT` | Lists local DBF sizes and record counts, clears the screen, shows command help, or exits. |
@@ -140,6 +143,47 @@ SELECT 1
 
 `LIST` and `DISPLAY` accept comma-separated expressions as columns. A qualified field in the area being scanned uses the current scan record. A qualified field from another area uses that area's cursor. A qualified `REPLACE` target updates its named area and evaluates its expressions in that area.
 
+### dBASE III relations and reports
+
+```sh
+mkdir -p target/stage3e-demo
+cargo run --locked -- --profile dbase3 --dir target/stage3e-demo
+```
+
+In a fresh working directory, create `CUSTOMERS` with `ID` (`N`, width 2, decimal places 0) and `NAME` (`C`, width 8). Append the rows `2, BETA` and `1, ALPHA` in that order, then run `INDEX ON ID TO BYID` followed by `USE` to close the table. Create `ORDERS` with `ORDERNO` (`N`, width 3, decimal places 0), `CUSTID` (`N`, width 2, decimal places 0), and `AMOUNT` (`N`, width 6, decimal places 2). Append `101, 2, 5.50`, `102, 1, 10.25`, and `103, 9, 2.00`.
+
+```text
+SELECT 1
+USE ORDERS
+SELECT 2
+USE CUSTOMERS INDEX BYID
+SELECT 1
+SET RELATION TO CUSTID INTO CUSTOMERS
+DISPLAY STATUS
+LIST ORDERNO, CUSTOMERS->NAME
+GO 3
+SELECT 2
+? EOF()
+SELECT 1
+```
+
+The list shows `BETA` for order 101, `ALPHA` for 102, and a blank name for 103. The EOF check prints `.T.`. An unmatched child supplies empty text, numeric zero or `.F.` according to field type when read from the parent. An indexed relation uses the same numeric equality or character prefix lookup as `SEEK`. With no child index, a positive whole number is a physical record number. Navigation and scans resolve the relation in the parent record's context. `SET RELATION TO` clears the selected area's relation. Closing or replacing either table removes its relation.
+
+Enter `CREATE REPORT SALES`. Type `Sales by customer` in **Page title** and press Tab. Enter each heading, expression, width and total flag below, pressing Tab after each entry. Press Ctrl+W to save. Use `MODIFY REPORT SALES` to reopen the definition.
+
+| Column heading | Column expression | Width | Total? |
+| --- | --- | --- | --- |
+| Order | `ORDERNO` | 5 | N |
+| Customer | `CUSTOMERS->NAME` | 8 | N |
+| Amount | `AMOUNT` | 7 | Y |
+
+```text
+REPORT FORM SALES
+REPORT FORM SALES HEADING 'Selected sales' FOR AMOUNT >= 5 NOEJECT TO FILE SALES.TXT
+```
+
+The first command opens a full-screen preview. Press Enter, Space or PgDn to advance and Esc to close. The second writes `SALES.TXT` atomically in the working directory with a total of `15.75`. File output uses CP437 and DOS line endings. Paginated reports show page numbers, the saved title or `HEADING`, and repeated column headers. `NOEJECT` suppresses the final form feed. `PLAIN` writes one continuous table with its column headers and totals. Reports honor the active index, `SET DELETED`, and relations. A successful report leaves the parent and its related areas at EOF.
+
 ### dBASE III ASSIST
 
 ```sh
@@ -148,7 +192,7 @@ cargo run --locked -- --profile dbase3 --dir fixtures
 
 Enter `ASSIST` or press F2. Press Enter under **Set Up** → **Database file**, type `demo`, then press Enter. Press Right four times to reach **Retrieve**, then Enter to run **List**. Esc returns to the dot prompt with the same table and cursor. Left and Right select categories, Up and Down select items, and Enter runs the command or prompts for its operands.
 
-The menu bar contains **Set Up**, **Create**, **Update**, **Position**, **Retrieve**, **Organize**, **Modify**, and **Tools**. It offers database open and create, Append, Edit, Browse, Locate, Go top, Go bottom, List, Display, Index, Pack, Command file, Directory and Quit ASSIST. Actions use the dot-prompt dispatcher and its normal editors.
+The menu bar contains **Set Up**, **Create**, **Update**, **Position**, **Retrieve**, **Organize**, **Modify**, and **Tools**. It offers database open and create, Append, Edit, Browse, Locate, Go top, Go bottom, List, Display, Index, Pack, Command file, Directory and Quit ASSIST. Choose **Report** under **Create** to define a report or under **Retrieve** to run one. Actions use the dot-prompt dispatcher and its normal editors.
 
 ### DOS dBASE II
 
@@ -171,6 +215,8 @@ The dBASE II header uses marker `0x02`, a 16-bit little-endian record count, upd
 The DOS dBASE II profile uses a single work area with `C`, `N` and `L` fields. NDX, DBT, the command-file editor and ASSIST are available in the dBASE III profile. The dBASE III profile supports one active non-unique NDX per work area with character or numeric keys. DBF, DBT and active NDX writes stage and sync each file before replacing it. When a replacement fails, the session attempts to restore already replaced sidecars. A process or system interruption between file replacements can leave the files out of sync. [Published NDX layout](https://www.clicketyclick.dk/databases/xbase/format/ndx.html)
 
 PRGs use the dot-prompt command set with nested `IF` / `ELSE` / `ENDIF` and `DO WHILE` / `ENDDO`. Execution stops at the first error and reports the file and line. Limits are 1 MiB per PRG, 16 nested programs and 100,000 instructions per invocation.
+
+Each dBASE III work area can link to one child and relations can form acyclic chains. The report editor and `.frm` format provide `implemented-unverified` coverage for the DOS dBASE III 1.00 workflow. The reader accepts CP437 definitions with the `HERITAGE REPORT 1` signature. Original DOS `.frm` interoperability and editor fidelity remain unverified. Reports fit 80 columns with up to 27 columns, a 16 KiB definition, and 64 MiB output. The numeric flags produce grand totals. Grouped subtotals and printer routing remain outside this implementation. [Stage 3E tests](TESTING.md#stage-3e)
 
 dBASE II CP/M, dBASE III Plus, other memo formats, and general PRG language features remain outside these profiles. Interactive screen fidelity and bidirectional file interoperability with the original DOS programs remain unverified.
 
