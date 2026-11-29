@@ -10,16 +10,18 @@ use crate::dbf::dbase3::{Field, FieldType, MAX_FILE_BYTES, Record};
 use crate::runtime::dbase3::Cursor;
 
 use super::WorkAreas;
+use super::functions::{Date, Function};
 
 const SYNTAX: &str = "Syntax error";
 const TYPE: &str = "Data type mismatch";
 const MAX_EXPRESSION_TOKENS: usize = 256;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) enum Value {
     Text(String),
     Number(f64),
     Logical(bool),
+    Date(Date),
 }
 
 impl Value {
@@ -30,17 +32,32 @@ impl Value {
         }
     }
 
-    fn number(self) -> Result<f64, &'static str> {
+    pub(super) fn number(self) -> Result<f64, &'static str> {
         match self {
             Self::Number(value) => Ok(value),
             _ => Err(TYPE),
         }
     }
 
-    fn text(self) -> Result<String, &'static str> {
+    pub(super) fn text(self) -> Result<String, &'static str> {
         match self {
             Self::Text(value) => Ok(value),
             _ => Err(TYPE),
+        }
+    }
+    pub(super) fn date(self) -> Result<Date, &'static str> {
+        match self {
+            Self::Date(value) => Ok(value),
+            _ => Err(TYPE),
+        }
+    }
+
+    pub(super) fn kind(&self) -> &'static str {
+        match self {
+            Self::Text(_) => "C",
+            Self::Number(_) => "N",
+            Self::Logical(_) => "L",
+            Self::Date(_) => "D",
         }
     }
 }
@@ -52,16 +69,19 @@ impl fmt::Display for Value {
             Self::Number(value) => value.fmt(output),
             Self::Logical(true) => output.write_str(".T."),
             Self::Logical(false) => output.write_str(".F."),
+            Self::Date(value) => output.write_str(&value.american()),
         }
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Context<'a, 'data> {
     pub record: Option<&'a Record<'data>>,
     pub cursor: Option<Cursor>,
     pub count: usize,
     pub found: bool,
     pub work: Option<WorkAreas<'a>>,
+    pub type_depth: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -71,7 +91,8 @@ pub(super) enum Expression {
     Logical(bool),
     Field(usize, FieldType),
     QualifiedField(String, String),
-    Function(Function, Option<Box<Self>>),
+    Variable(String),
+    Function(Function, Vec<Self>),
     Not(Box<Self>),
     Signed { negate: bool, operand: Box<Self> },
     Binary(Binary, Box<Self>, Box<Self>),
@@ -131,9 +152,12 @@ impl Expression {
                 .work
                 .ok_or("Alias not found")?
                 .qualified(alias, field, context.record)?,
-            Self::Function(function, argument) => {
-                function.evaluate(argument.as_deref(), context)?
-            }
+            Self::Variable(name) => context
+                .work
+                .and_then(|work| work.variables.get(name))
+                .map(|value| value.as_ref().clone())
+                .ok_or("Variable not found")?,
+            Self::Function(function, arguments) => function.evaluate(arguments, context)?,
             Self::Not(operand) => Value::Logical(!operand.evaluate(context)?.logical()?),
             Self::Signed { negate, operand } => {
                 let value = operand.evaluate(context)?.number()?;
@@ -178,7 +202,8 @@ pub(super) fn field_value(
 ) -> Result<Value, &'static str> {
     let bytes = record.values().nth(index).expect("bound field index");
     Ok(match kind {
-        FieldType::Character | FieldType::Date => Value::Text(decode_field(bytes)),
+        FieldType::Character => Value::Text(decode_field(bytes)),
+        FieldType::Date => Value::Date(Date::from_disk(str::from_utf8(bytes).unwrap_or(""))),
         FieldType::Memo => Value::Text(decode_memo(record.memo(index).unwrap_or_default())),
         FieldType::Numeric => {
             let text = str::from_utf8(bytes).map_err(|_| TYPE)?.trim_ascii();
@@ -221,75 +246,6 @@ pub(super) fn decode_field(bytes: &[u8]) -> String {
             _ => decode_byte(CodePage::Cp437, byte),
         })
         .collect()
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(super) enum Function {
-    Recno,
-    RecCount,
-    Bof,
-    Eof,
-    Deleted,
-    Found,
-    Alias,
-    Trim,
-    Upper,
-    Lower,
-}
-
-impl Function {
-    fn parse(name: &str) -> Result<Self, &'static str> {
-        match name.to_ascii_uppercase().as_str() {
-            "RECNO" => Ok(Self::Recno),
-            "RECCOUNT" => Ok(Self::RecCount),
-            "BOF" => Ok(Self::Bof),
-            "EOF" => Ok(Self::Eof),
-            "DELETED" => Ok(Self::Deleted),
-            "FOUND" => Ok(Self::Found),
-            "ALIAS" => Ok(Self::Alias),
-            "TRIM" => Ok(Self::Trim),
-            "UPPER" => Ok(Self::Upper),
-            "LOWER" => Ok(Self::Lower),
-            _ => Err("Function not found"),
-        }
-    }
-
-    fn takes_text(self) -> bool {
-        matches!(self, Self::Trim | Self::Upper | Self::Lower)
-    }
-
-    fn evaluate(
-        self,
-        argument: Option<&Expression>,
-        context: &Context<'_, '_>,
-    ) -> Result<Value, &'static str> {
-        if let Some(argument) = argument {
-            let text = argument.evaluate(context)?.text()?;
-            return Ok(Value::Text(match self {
-                Self::Trim => text.trim_end_matches(' ').to_owned(),
-                Self::Upper => text.to_uppercase(),
-                Self::Lower => text.to_lowercase(),
-                _ => unreachable!("validated function arguments"),
-            }));
-        }
-        if matches!(self, Self::Found) {
-            return Ok(Value::Logical(context.found));
-        }
-        if matches!(self, Self::Alias) {
-            return Ok(Value::Text(
-                context.work.map_or("", WorkAreas::alias).to_owned(),
-            ));
-        }
-        let cursor = context.cursor.ok_or("No database in use")?;
-        Ok(match self {
-            Self::Recno => Value::Number(cursor.recno as f64),
-            Self::RecCount => Value::Number(context.count as f64),
-            Self::Bof => Value::Logical(cursor.bof),
-            Self::Eof => Value::Logical(cursor.eof),
-            Self::Deleted => Value::Logical(cursor.deleted),
-            _ => unreachable!("validated function arguments"),
-        })
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -355,6 +311,7 @@ impl Binary {
                         left.partial_cmp(&right).expect("finite numbers")
                     }
                     (Value::Logical(left), Value::Logical(right)) => left.cmp(&right),
+                    (Value::Date(left), Value::Date(right)) => left.cmp(&right),
                     _ => return Err(TYPE),
                 };
                 Ok(Value::Logical(match self {
@@ -371,7 +328,7 @@ impl Binary {
     }
 }
 
-fn finite(number: f64) -> Result<f64, &'static str> {
+pub(super) fn finite(number: f64) -> Result<f64, &'static str> {
     if number.is_finite() {
         Ok(number)
     } else {
@@ -573,6 +530,9 @@ impl<'a, 'field> Parser<'a, 'field> {
             let Some(Token::Name(field)) = self.tokens.next() else {
                 return Err(SYNTAX);
             };
+            if name.eq_ignore_ascii_case("M") {
+                return Ok(Expression::Variable(field.to_ascii_uppercase()));
+            }
             return Ok(Expression::QualifiedField(
                 name.to_owned(),
                 field.to_owned(),
@@ -581,23 +541,32 @@ impl<'a, 'field> Parser<'a, 'field> {
         if matches!(self.tokens.peek(), Some(Token::Open)) {
             self.tokens.next();
             let function = Function::parse(name)?;
-            let argument = if function.takes_text() {
-                Some(Box::new(self.expression(0)?))
-            } else {
-                None
-            };
+            let mut arguments = Vec::new();
+            if !matches!(self.tokens.peek(), Some(Token::Close)) {
+                loop {
+                    arguments.push(self.expression(0)?);
+                    if !matches!(self.tokens.peek(), Some(Token::Comma(_))) {
+                        break;
+                    }
+                    self.tokens.next();
+                }
+            }
             self.close()?;
-            return Ok(Expression::Function(function, argument));
+            if !function.arity().contains(&arguments.len()) {
+                return Err(SYNTAX);
+            }
+            return Ok(Expression::Function(function, arguments));
         }
-        let Some(fields) = self.fields else {
-            return Ok(Expression::Field(0, FieldType::Character));
-        };
-        fields
+        Ok(self
+            .fields
+            .unwrap_or_default()
             .iter()
             .enumerate()
             .find(|(_, field)| field.name().eq_ignore_ascii_case(name))
-            .map(|(index, field)| Expression::Field(index, field.kind()))
-            .ok_or("Variable not found")
+            .map_or_else(
+                || Expression::Variable(name.to_ascii_uppercase()),
+                |(index, field)| Expression::Field(index, field.kind()),
+            ))
     }
 
     fn close(&mut self) -> Result<(), &'static str> {
@@ -621,6 +590,7 @@ mod tests {
                 count: 0,
                 found: false,
                 work: None,
+                type_depth: 0,
             })
             .map(|value| value.to_string())
     }

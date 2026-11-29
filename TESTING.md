@@ -73,3 +73,14 @@ cargo test --locked --test stage2d
 | DOS dBASE III 1.00 ASSIST and DOS dBASE II | Runs both report menu actions through ASSIST. Verifies that the dBASE II command dispatcher rejects the dBASE III additions and that the existing dBASE II CLI round trip still passes. |
 
 The tests generate independently authored order and customer records in temporary directories. They provide `implemented-unverified` evidence. Follow the interactive [relations and reports walkthrough](README.md#dbase-iii-relations-and-reports) to reproduce the workflow. The original DOS report definition format, screen behavior and printer output require separate verification. [Remaining limits](README.md#remaining-limits)
+
+## Stage 4E
+
+```sh
+cargo test --locked --test stage4e
+cargo test --locked --test stage3e
+```
+
+The Stage 4E suite exercises the live `dbase3` prompt with synthetic fixtures. It checks every added function, CP437 character positions, numeric and date errors, case-insensitive variables, input and PRG resumption, indexed literal searches, and filters in ordered scans and related work areas. Data tests check aggregate scopes and conditions, DBF projections and sorting, exact SDF and delimited bytes, rejection of malformed imports, and DBF, DBT and NDX state after `ZAP` and reopening.
+
+These tests provide `implemented-unverified` evidence for the dBASE III Plus-style syntax added to the DOS dBASE III session. [Functions and data commands](README.md#dbase-iii-functions-and-data-commands)

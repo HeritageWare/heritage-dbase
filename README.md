@@ -56,7 +56,7 @@ Use Left, Right, Home, End, Backspace, and Delete to edit and Up or Down to reca
 | `ASSIST` or F2 | Opens the dBASE III pull-down menu. Esc returns to the dot prompt. |
 | `DIR`, `CLEAR`, `HELP`, `QUIT` | Lists local DBF sizes and record counts, clears the screen, shows command help, or exits. |
 
-Keywords are case-insensitive. Longer keywords accept familiar four-letter forms such as `DISP STRU`, `SET DELE ON`, and `CONT`. Expressions accept fields, quoted strings, decimal numbers, `.T.` and `.F.`, parentheses, arithmetic, comparisons, and `.AND.`, `.OR.`, and `.NOT.`. The supported functions are `RECNO()`, `RECCOUNT()`, `BOF()`, `EOF()`, `DELETED()`, `FOUND()`, `ALIAS()`, `TRIM()`, `UPPER()`, and `LOWER()`. Text comparisons are case-sensitive and ignore right padding. `+` concatenates two character values.
+Keywords are case-insensitive. Longer keywords accept familiar four-letter forms such as `DISP STRU`, `SET DELE ON`, and `CONT`. Expressions accept fields, quoted strings, decimal numbers, `.T.` and `.F.`, parentheses, arithmetic, comparisons, and `.AND.`, `.OR.`, and `.NOT.`. Expressions also accept session variables and standard functions. Text comparisons are case-sensitive and ignore right padding. `+` concatenates two character values.
 
 The headless mode replays UTF-8 keys through the same session and prints 25 rows of 80 characters plus the final cursor position and visibility. Each script line names a key or supplies text after `TEXT:`.
 
@@ -184,6 +184,33 @@ REPORT FORM SALES HEADING 'Selected sales' FOR AMOUNT >= 5 NOEJECT TO FILE SALES
 
 The first command opens a full-screen preview. Press Enter, Space or PgDn to advance and Esc to close. The second writes `SALES.TXT` atomically in the working directory with a total of `15.75`. File output uses CP437 and DOS line endings. Paginated reports show page numbers, the saved title or `HEADING`, and repeated column headers. `NOEJECT` suppresses the final form feed. `PLAIN` writes one continuous table with its column headers and totals. Reports honor the active index, `SET DELETED`, and relations. A successful report leaves the parent and its related areas at EOF.
 
+### dBASE III functions and data commands
+
+The dot prompt and PRGs share these expression functions.
+
+| Category | Functions |
+| --- | --- |
+| Character | `SUBSTR`, `AT`, `LEFT`, `RIGHT`, `STR`, `VAL`, `LTRIM`, `RTRIM`, `TRIM`, `UPPER`, `LOWER`, `LEN`, `ASC`, `CHR`, `SPACE`, `REPLICATE`, `STUFF`, `TRANSFORM` |
+| Numeric | `ABS`, `INT`, `ROUND`, `MAX`, `MIN`, `SQRT`, `MOD`, `EXP`, `LOG` |
+| Date | `DATE`, `DTOC`, `CTOD`, `YEAR`, `MONTH`, `DAY`, `DOW`, `CDOW`, `CMONTH` |
+| Logical and status | `IIF`, `FOUND`, `EOF`, `BOF`, `DELETED`, `RECNO`, `RECCOUNT`, `ALIAS`, `DBF`, `TYPE`, `FILE`, `ISALPHA`, `ISLOWER`, `ISUPPER` |
+
+Character positions start at 1. `ASC` and `CHR` use CP437. `TRANSFORM` formats character, numeric and logical pictures. `DTOC(date)` returns `MM/DD/YY`, and `CTOD(text)` accepts month/day/year with two-digit years in the 1900s or an explicit four-digit year. `DATE()` uses the UTC calendar date. `TYPE('expression')` returns a type code such as `N` for numeric or `U` for undefined. `DBF()` returns the open filename and `FILE()` resolves relative names against the session directory.
+
+| Command | Behavior |
+| --- | --- |
+| `SET FILTER TO [condition]` | Sets or clears the selected area's filter for relative navigation, listings, aggregates, searches with `LOCATE`, and reports. Explicit `GO n` selects a physical record. |
+| `SUM \| AVERAGE [expressions] [scope] [FOR condition] [WHILE condition] [TO variables]` | Computes one result per comma-separated expression, or per numeric field by default. Use `ALL`, `REST`, `NEXT n` or `RECORD n`. `WHILE` stops at its first false condition and defaults to starting at the current record. |
+| `COPY TO file [FIELDS names] [scope] [FOR condition] [TYPE ...]` | Writes a new DBF or text file. A DBF copy preserves deletion marks and copies selected memo fields into a new DBT. |
+| `APPEND FROM file [FOR condition] [TYPE ...]` | Imports matching DBF fields by name or text fields in table order. `FOR` evaluates the incoming values in the destination schema. |
+| `SORT TO file ON field [/A\|/D] [FOR condition]`, `ZAP` | Writes a new DBF sorted on one field, or removes every record from the active table and resets its DBT and active NDX. |
+| `STORE expression TO variables`, `FIND literal` | Assigns one value to one or more comma-separated session variables, or searches the active index with a literal. Use `M->name` when a field has the same name as a variable. |
+| `WAIT [prompt] [TO variable]`, `ACCEPT [prompt] TO variable`, `INPUT [prompt] TO variable` | Reads one key, a line of literal text, or an expression. Headless key scripts supply the same input as the terminal, including when a PRG pauses for input. |
+
+Transfer commands default to DBF. `TYPE SDF` uses fixed-width fields. `TYPE DELIMITED` uses comma separators and double-quoted character fields. `WITH 'x'` selects a different quote character and `WITH BLANK` selects an unquoted space separator. Text transfers use CP437 and DOS line endings and omit memo fields. Text paths without an extension default to `.txt`.
+
+Stage 4E adds dBASE III Plus-style commands and functions to the `dbase3` session. Its coverage comes from synthetic tests. [Stage 4E tests](TESTING.md#stage-4e)
+
 ### dBASE III ASSIST
 
 ```sh
@@ -218,7 +245,7 @@ PRGs use the dot-prompt command set with nested `IF` / `ELSE` / `ENDIF` and `DO 
 
 Each dBASE III work area can link to one child and relations can form acyclic chains. The report editor and `.frm` format provide `implemented-unverified` coverage for the DOS dBASE III 1.00 workflow. The reader accepts CP437 definitions with the `HERITAGE REPORT 1` signature. Original DOS `.frm` interoperability and editor fidelity remain unverified. Reports fit 80 columns with up to 27 columns, a 16 KiB definition, and 64 MiB output. The numeric flags produce grand totals. Grouped subtotals and printer routing remain outside this implementation. [Stage 3E tests](TESTING.md#stage-3e)
 
-dBASE II CP/M, dBASE III Plus, other memo formats, and general PRG language features remain outside these profiles. Interactive screen fidelity and bidirectional file interoperability with the original DOS programs remain unverified.
+dBASE II CP/M, a dedicated dBASE III Plus profile, other memo formats, and general PRG language features remain outside these profiles. Interactive screen fidelity and bidirectional file interoperability with the original DOS programs remain unverified.
 
 ### Batch DBF tooling
 

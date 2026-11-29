@@ -5,7 +5,8 @@ use std::cmp::Ordering;
 use crate::dbf::dbase3::{Field, FieldType, MAX_FILE_BYTES, Record, Table, writer};
 use crate::runtime::dbase3::Cursor;
 
-use super::expression::{Binary, Context, Expression, Function, Value};
+use super::expression::{Binary, Context, Expression, Value};
+use super::functions::Function;
 
 const PAGE_SIZE: usize = 512;
 const EXPRESSION_START: usize = 24;
@@ -39,6 +40,10 @@ impl Layout {
     }
 
     fn key(&self, value: Value, pad: bool) -> Result<Key, &'static str> {
+        let value = match value {
+            Value::Date(date) => Value::Text(date.disk()),
+            value => value,
+        };
         match value {
             Value::Number(number) if self.numeric => Ok(Key::Number(number)),
             Value::Text(text) if !self.numeric => {
@@ -202,6 +207,10 @@ impl Index {
         self.entries.iter().map(|entry| entry.record).collect()
     }
 
+    pub fn is_numeric(&self) -> bool {
+        self.layout.numeric
+    }
+
     pub fn seek(
         &self,
         value: Value,
@@ -241,9 +250,9 @@ fn key_width(expression: &Expression, fields: &[Field]) -> Result<Option<usize>,
             _ => Err(TYPE),
         },
         Expression::Function(
-            Function::Trim | Function::Upper | Function::Lower,
-            Some(argument),
-        ) => key_width(argument, fields)?.map(Some).ok_or(TYPE),
+            Function::Trim | Function::Ltrim | Function::Rtrim | Function::Upper | Function::Lower,
+            arguments,
+        ) => key_width(&arguments[0], fields)?.map(Some).ok_or(TYPE),
         _ => Err(TYPE),
     }
 }
@@ -266,6 +275,7 @@ fn record_key(
             count,
             found: false,
             work: None,
+            type_depth: 0,
         })?,
         true,
     )

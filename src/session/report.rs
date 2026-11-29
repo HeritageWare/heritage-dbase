@@ -209,12 +209,10 @@ impl Session {
             })
             .collect::<Result<Vec<_>, &'static str>>()?;
         let mut report = Pagination::new(&definition, form.heading.as_deref(), form.plain)?;
-        for record in area
-            .ordered_records()
-            .filter(|record| area.is_visible(record))
-        {
-            let context = work.scan_context(&record)?;
-            if matches_filter(filter.as_ref(), &context)? {
+        for record in area.ordered_records() {
+            if let Some(context) = work.visible_context(&record, false)?
+                && matches_filter(filter.as_ref(), &context)?
+            {
                 let mut line = String::new();
                 for column in &mut columns {
                     let value = column.expression.evaluate(&context)?;
@@ -295,6 +293,7 @@ impl ReportColumn<'_> {
             Ok(match value {
                 Value::Text(text) => format_text(&text, width),
                 Value::Logical(value) => format_text(logical(value), width),
+                Value::Date(value) => format_text(&value.disk(), width),
                 Value::Number(_) => unreachable!("numeric report column"),
             })
         }

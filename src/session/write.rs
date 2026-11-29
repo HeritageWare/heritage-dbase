@@ -14,7 +14,7 @@ use super::expression::{Expression, Value};
 use super::files::{self, StagedFile};
 use super::fullscreen::{self, FullScreen, RecordMode, Records};
 use super::index::Index;
-use super::{NO_TABLE, OpenTable, Profile, Session, WorkAreas, area_number, matches_filter};
+use super::{NO_TABLE, OpenTable, Profile, Session, area_number, matches_filter};
 
 pub(super) struct ActiveIndex {
     path: PathBuf,
@@ -235,7 +235,7 @@ impl Session {
                     }
                 }
             }
-            Scope::Next(_) => unreachable!("mark command scope"),
+            Scope::Next(_) | Scope::Rest => unreachable!("mark command scope"),
         }
         let recno = area.cursor().recno;
         if let Some(edit) = edit {
@@ -255,7 +255,7 @@ impl Session {
         } else {
             (self.selected, name)
         };
-        let work = WorkAreas::new(&self.areas, selected);
+        let work = self.work_in(selected);
         let area = &work.open().ok_or(NO_TABLE)?.area;
         let table = area.table();
         let field = table
@@ -301,7 +301,7 @@ impl Session {
         self.commit(self.selected, edit, None)
     }
 
-    fn commit(
+    pub(super) fn commit(
         &mut self,
         selected: usize,
         edit: writer::Edit,
@@ -369,6 +369,13 @@ impl Session {
         Ok(())
     }
 
+    pub(super) fn zap(&mut self) -> Result<(), String> {
+        let edit = writer::Edit::empty(self.area()?.table());
+        self.commit(self.selected, edit, None)?;
+        self.sync_relation()?;
+        Ok(())
+    }
+
     pub(super) fn create_index(&mut self, expression: &str, name: &str) -> Result<(), String> {
         let open = self.areas[self.selected].table.as_mut().ok_or(NO_TABLE)?;
         let dbf_path = open.current_path().map_err(io_error)?;
@@ -413,6 +420,21 @@ impl Session {
         self.place_locate(found)
     }
 
+    pub(super) fn find_literal(&mut self, literal: String) -> Result<(), String> {
+        let open = self.areas[self.selected].table.as_ref().ok_or(NO_TABLE)?;
+        let active = open.index.as_ref().ok_or("No index in use")?;
+        let value = if active.index.is_numeric() {
+            let number = literal
+                .parse::<f64>()
+                .map_err(|_| "Invalid numeric search key")?;
+            Value::Number(super::expression::finite(number)?)
+        } else {
+            Value::Text(literal)
+        };
+        let found = open.seek_key(value)?;
+        self.place_locate(found)
+    }
+
     pub(super) fn modify(&mut self, name: &str) -> Result<(), String> {
         let target = files::named_path(&self.directory, name, "prg").map_err(io_error)?;
         let (path, exists) = output_path(&target, "prg").map_err(io_error)?;
@@ -433,6 +455,7 @@ impl Session {
 fn replacement(kind: FieldType, value: Value) -> Result<String, &'static str> {
     match (kind, value) {
         (FieldType::Character | FieldType::Date | FieldType::Memo, Value::Text(text)) => Ok(text),
+        (FieldType::Date, Value::Date(value)) => Ok(value.disk()),
         (FieldType::Numeric, Value::Number(value)) => Ok(value.to_string()),
         (FieldType::Logical, Value::Logical(value)) => Ok(if value { "T" } else { "F" }.to_owned()),
         _ => Err("Data type mismatch"),
@@ -459,7 +482,7 @@ fn memo_path(dbf: &Path) -> io::Result<PathBuf> {
     Ok(memo)
 }
 
-fn create_table(path: &Path, table: &Table<'_>) -> Result<Option<PathBuf>, String> {
+pub(super) fn create_table(path: &Path, table: &Table<'_>) -> Result<Option<PathBuf>, String> {
     let dbf = StagedFile::new(path, table.bytes()).map_err(io_error)?;
     let Some(bytes) = table.memo_bytes() else {
         dbf.create().map_err(io_error)?;

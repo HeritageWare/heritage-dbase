@@ -156,6 +156,10 @@ impl<'table, 'data> WorkArea<'table, 'data> {
         self.position
     }
 
+    pub(crate) fn set_position(&mut self, position: Position) {
+        self.position = position;
+    }
+
     pub fn current(&self) -> Option<Record<'_>> {
         match self.position {
             Position::Record(number) | Position::Bof(number) => self.table().record(number),

@@ -32,6 +32,28 @@ pub(super) enum Command<'a> {
         filter: Option<&'a str>,
     },
     Pack,
+    Zap,
+    SetFilter(Option<&'a str>),
+    Aggregate(Aggregate<'a>),
+    Copy {
+        file: &'a str,
+        fields: Option<Vec<&'a str>>,
+        scan: Scan<'a>,
+        format: TransferFormat,
+    },
+    AppendFrom {
+        file: &'a str,
+        filter: Option<&'a str>,
+        format: TransferFormat,
+    },
+    Sort {
+        file: &'a str,
+        field: &'a str,
+        descending: bool,
+        filter: Option<&'a str>,
+    },
+    Store(&'a str, Vec<&'a str>),
+    Input(InputKind, Option<&'a str>, Option<&'a str>),
     Index {
         expression: &'a str,
         file: &'a str,
@@ -39,6 +61,7 @@ pub(super) enum Command<'a> {
     SetIndex(Option<&'a str>),
     SetRelation(Option<(&'a str, &'a str)>),
     Seek(&'a str),
+    Find(String),
     Modify(&'a str),
     Do(&'a str),
     Navigate(Navigation),
@@ -72,10 +95,43 @@ pub(super) struct ReportForm<'a> {
     pub output: Option<&'a str>,
 }
 
-#[derive(Clone, Copy)]
+pub(super) struct Aggregate<'a> {
+    pub average: bool,
+    pub columns: Option<&'a str>,
+    pub scan: Scan<'a>,
+    pub variables: Option<Vec<&'a str>>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Scan<'a> {
+    pub scope: Option<Scope>,
+    pub filter: Option<&'a str>,
+    pub while_true: Option<&'a str>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TransferFormat {
+    #[default]
+    Dbf,
+    Sdf,
+    Delimited {
+        separator: u8,
+        quote: Option<u8>,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum InputKind {
+    Wait,
+    Accept,
+    Input,
+}
+
+#[derive(Debug, Clone, Copy)]
 pub(super) enum Scope {
     Current,
     All,
+    Rest,
     Next(usize),
     Record(usize),
 }
@@ -107,6 +163,9 @@ impl<'a> Command<'a> {
             "APPEND" | "APPE" if rest.eq_ignore_ascii_case("BLANK") => {
                 Ok(Self::Append { blank: true })
             }
+            "APPEND" | "APPE" if word(rest).0.eq_ignore_ascii_case("FROM") => {
+                transfer(word(rest).1, false).map_err(str::to_owned)
+            }
             "APPEND" | "APPE" => no_operands(rest, Self::Append { blank: false }),
             "EDIT" => Ok(Self::Edit(if rest.is_empty() {
                 None
@@ -118,6 +177,39 @@ impl<'a> Command<'a> {
             "RECALL" | "RECA" => mark(rest, false),
             "REPLACE" | "REPL" => replace(rest),
             "PACK" => no_operands(rest, Self::Pack),
+            "ZAP" => no_operands(rest, Self::Zap),
+            "SUM" => Ok(Self::Aggregate(aggregate(rest, false)?)),
+            "AVERAGE" | "AVER" => Ok(Self::Aggregate(aggregate(rest, true)?)),
+            "COPY" => {
+                let (keyword, source) = word(rest);
+                if !keyword.eq_ignore_ascii_case("TO") {
+                    return Err(SYNTAX.into());
+                }
+                transfer(source, true).map_err(str::to_owned)
+            }
+            "SORT" => sort(rest).map_err(str::to_owned),
+            "STORE" | "STOR" => {
+                let (source, names) = split_keyword(rest, "TO").ok_or(SYNTAX)?;
+                Ok(Self::Store(source, identifiers(names)?))
+            }
+            "WAIT" => input(rest, InputKind::Wait).map_err(str::to_owned),
+            "ACCEPT" | "ACCE" => input(rest, InputKind::Accept).map_err(str::to_owned),
+            "INPUT" | "INPU" => input(rest, InputKind::Input).map_err(str::to_owned),
+            "FIND" => {
+                if rest.is_empty() {
+                    return Err(SYNTAX.into());
+                }
+                let literal = if rest.starts_with(['\'', '"']) {
+                    let (value, tail) = quoted_text(rest)?;
+                    if !tail.is_empty() {
+                        return Err(SYNTAX.into());
+                    }
+                    value
+                } else {
+                    rest.to_owned()
+                };
+                Ok(Self::Find(literal))
+            }
             "INDEX" | "INDE" => index(rest),
             "SEEK" if !rest.is_empty() => Ok(Self::Seek(rest)),
             "SEEK" => Err(SYNTAX.into()),
@@ -162,6 +254,15 @@ impl<'a> Command<'a> {
                 | Self::Index { .. }
                 | Self::SetIndex(_)
                 | Self::SetRelation(_)
+                | Self::SetFilter(_)
+                | Self::Aggregate(_)
+                | Self::Copy { .. }
+                | Self::AppendFrom { .. }
+                | Self::Zap
+                | Self::Sort { .. }
+                | Self::Store(..)
+                | Self::Input(..)
+                | Self::Find(_)
                 | Self::Seek(_)
                 | Self::Modify(_)
                 | Self::EditReport { .. }
@@ -334,13 +435,19 @@ fn navigation<'a>(line: &str) -> Result<Command<'a>, String> {
 fn setting(input: &str) -> Result<Command<'_>, String> {
     let (setting, value) = word(input);
     let setting = setting.to_ascii_uppercase();
-    if matches!(setting.as_str(), "INDEX" | "INDE" | "RELATION" | "RELA") {
+    if matches!(
+        setting.as_str(),
+        "INDEX" | "INDE" | "RELATION" | "RELA" | "FILTER" | "FILT"
+    ) {
         let (keyword, source) = word(value);
         if !keyword.eq_ignore_ascii_case("TO") {
             return Err(SYNTAX.into());
         }
         if matches!(setting.as_str(), "INDEX" | "INDE") {
             return Ok(Command::SetIndex(filename(source)?));
+        }
+        if matches!(setting.as_str(), "FILTER" | "FILT") {
+            return Ok(Command::SetFilter((!source.is_empty()).then_some(source)));
         }
         if source.is_empty() {
             return Ok(Command::SetRelation(None));
@@ -362,6 +469,270 @@ fn setting(input: &str) -> Result<Command<'_>, String> {
         "HEADING" | "HEAD" => Ok(Command::SetHeading(enabled)),
         _ => Err(SYNTAX.to_owned()),
     }
+}
+
+fn identifiers(input: &str) -> Result<Vec<&str>, &'static str> {
+    input
+        .split(',')
+        .map(|name| {
+            let name = name.trim();
+            let mut bytes = name.bytes();
+            if bytes
+                .next()
+                .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == b'_')
+                && bytes.all(|ch| ch.is_ascii_alphanumeric() || ch == b'_')
+            {
+                Ok(name)
+            } else {
+                Err(SYNTAX)
+            }
+        })
+        .collect()
+}
+
+const SCOPES: &[&str] = &["ALL", "REST", "NEXT", "RECORD", "RECO"];
+const AGGREGATE_CLAUSES: &[&str] = &[
+    "ALL", "REST", "NEXT", "RECORD", "RECO", "FOR", "WHILE", "TO",
+];
+const TRANSFER_CLAUSES: &[&str] = &[
+    "ALL", "REST", "NEXT", "RECORD", "RECO", "FOR", "TYPE", "FIELDS",
+];
+
+fn starts_with_keyword(source: &str, keywords: &[&str]) -> bool {
+    let keyword = word(source).0;
+    keywords
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(keyword))
+}
+
+fn scope<'a>(keyword: &str, source: &'a str) -> Result<(Scope, &'a str), &'static str> {
+    Ok(match keyword {
+        "ALL" => (Scope::All, source),
+        "REST" => (Scope::Rest, source),
+        "NEXT" | "RECORD" | "RECO" => {
+            let (value, tail) = word(source);
+            let number = value.parse().map_err(|_| SYNTAX)?;
+            let scope = if keyword == "NEXT" {
+                Scope::Next(number)
+            } else {
+                Scope::Record(number)
+            };
+            (scope, tail)
+        }
+        _ => return Err(SYNTAX),
+    })
+}
+
+fn predicate<'a>(source: &'a str, clauses: &[&str]) -> Result<(&'a str, &'a str), &'static str> {
+    let (condition, tail) = split_keywords(source, clauses, |prefix| {
+        Expression::validate_syntax(prefix).is_ok()
+    })
+    .unwrap_or((source, ""));
+    Expression::validate_syntax(condition)?;
+    Ok((condition, tail))
+}
+
+fn aggregate(source: &str, average: bool) -> Result<Aggregate<'_>, &'static str> {
+    let (columns, mut tail) = if starts_with_keyword(source, AGGREGATE_CLAUSES) {
+        ("", source)
+    } else {
+        split_keywords(source, AGGREGATE_CLAUSES, |prefix| {
+            Expression::columns(prefix, &[]).is_ok()
+        })
+        .unwrap_or((source, ""))
+    };
+    let mut scan = Scan::default();
+    let mut variables = None;
+    while !tail.is_empty() {
+        let (keyword, value) = word(tail);
+        let keyword = keyword.to_ascii_uppercase();
+        tail = match keyword.as_str() {
+            "TO" if variables.is_none() => {
+                variables = Some(identifiers(value)?);
+                ""
+            }
+            "FOR" if scan.filter.is_none() => {
+                let (condition, tail) = predicate(value, AGGREGATE_CLAUSES)?;
+                scan.filter = Some(condition);
+                tail
+            }
+            "WHILE" if scan.while_true.is_none() => {
+                let (condition, tail) = predicate(value, AGGREGATE_CLAUSES)?;
+                scan.while_true = Some(condition);
+                tail
+            }
+            _ if scan.scope.is_none() => {
+                let (selection, tail) = scope(&keyword, value)?;
+                scan.scope = Some(selection);
+                tail
+            }
+            _ => return Err(SYNTAX),
+        };
+    }
+    Ok(Aggregate {
+        average,
+        columns: (!columns.is_empty()).then_some(columns),
+        scan,
+        variables,
+    })
+}
+
+fn transfer(source: &str, copy: bool) -> Result<Command<'_>, &'static str> {
+    let (file, mut tail) = filename_prefix(source)?;
+    let mut fields = None;
+    let mut scan = Scan::default();
+    let mut format = TransferFormat::Dbf;
+    let clauses = if copy {
+        TRANSFER_CLAUSES
+    } else {
+        &["FOR", "TYPE"]
+    };
+    while !tail.is_empty() {
+        let (keyword, value) = word(tail);
+        let keyword = keyword.to_ascii_uppercase();
+        tail = match keyword.as_str() {
+            "FIELDS" if copy && fields.is_none() => {
+                let (names, tail) =
+                    split_keywords(value, clauses, |prefix| identifiers(prefix).is_ok())
+                        .unwrap_or((value, ""));
+                fields = Some(identifiers(names)?);
+                tail
+            }
+            "FOR" if scan.filter.is_none() => {
+                let (condition, tail) = predicate(value, clauses)?;
+                scan.filter = Some(condition);
+                tail
+            }
+            "TYPE" if format == TransferFormat::Dbf => {
+                let (encoding, tail) = transfer_format(value)?;
+                format = encoding;
+                tail
+            }
+            _ if copy && scan.scope.is_none() => {
+                let (selection, tail) = scope(&keyword, value)?;
+                scan.scope = Some(selection);
+                tail
+            }
+            _ => return Err(SYNTAX),
+        };
+    }
+    Ok(if copy {
+        Command::Copy {
+            file,
+            fields,
+            scan,
+            format,
+        }
+    } else {
+        Command::AppendFrom {
+            file,
+            filter: scan.filter,
+            format,
+        }
+    })
+}
+
+fn transfer_format(source: &str) -> Result<(TransferFormat, &str), &'static str> {
+    use heritage_dos_console::{CodePage, encode_char};
+
+    let (kind, tail) = word(source);
+    if kind.eq_ignore_ascii_case("SDF") {
+        return Ok((TransferFormat::Sdf, tail));
+    }
+    if !kind.eq_ignore_ascii_case("DELIMITED") && !kind.eq_ignore_ascii_case("DELI") {
+        return Err(SYNTAX);
+    }
+    let (keyword, value) = word(tail);
+    let mut format = TransferFormat::Delimited {
+        separator: b',',
+        quote: Some(b'"'),
+    };
+    if !keyword.eq_ignore_ascii_case("WITH") {
+        return Ok((format, tail));
+    }
+    let (raw, tail) = word(value);
+    if raw.eq_ignore_ascii_case("BLANK") {
+        format = TransferFormat::Delimited {
+            separator: b' ',
+            quote: None,
+        };
+    } else {
+        let (delimiter, rest) = if raw.len() == 1 && !tail.starts_with(['\'', '"']) {
+            (raw.to_owned(), tail)
+        } else if value.starts_with(['\'', '"']) {
+            quoted_text(value)?
+        } else {
+            (raw.to_owned(), tail)
+        };
+        let mut chars = delimiter.chars();
+        let ch = chars.next().filter(|ch| !ch.is_control()).ok_or(SYNTAX)?;
+        if chars.next().is_some() {
+            return Err(SYNTAX);
+        }
+        let quote = encode_char(CodePage::Cp437, ch)
+            .filter(|&byte| byte != b',')
+            .ok_or(SYNTAX)?;
+        return Ok((
+            TransferFormat::Delimited {
+                separator: b',',
+                quote: Some(quote),
+            },
+            rest,
+        ));
+    }
+    Ok((format, tail))
+}
+
+fn sort(source: &str) -> Result<Command<'_>, &'static str> {
+    let (keyword, source) = word(source);
+    let (file, source) = filename_prefix(source)?;
+    let (on, source) = word(source);
+    if !keyword.eq_ignore_ascii_case("TO") || !on.eq_ignore_ascii_case("ON") {
+        return Err(SYNTAX);
+    }
+    let (field, mut tail) = word(source);
+    let (name, order) = if let Some((name, order)) = field.split_once('/') {
+        (name, Some(order))
+    } else if tail.starts_with('/') {
+        let (order, rest) = word(&tail[1..]);
+        tail = rest;
+        (field, Some(order))
+    } else {
+        (field, None)
+    };
+    if identifiers(name)?.len() != 1 {
+        return Err(SYNTAX);
+    }
+    let descending = match order.map(str::to_ascii_uppercase).as_deref() {
+        None | Some("A") => false,
+        Some("D") => true,
+        _ => return Err(SYNTAX),
+    };
+    Ok(Command::Sort {
+        file,
+        field: name,
+        descending,
+        filter: filter(tail)?,
+    })
+}
+
+fn input(source: &str, kind: InputKind) -> Result<Command<'_>, &'static str> {
+    let (keyword, tail) = word(source);
+    let (prompt, variable) = if keyword.eq_ignore_ascii_case("TO") {
+        (None, Some(tail))
+    } else if let Some((prompt, variable)) = split_keyword(source, "TO") {
+        (Some(prompt), Some(variable))
+    } else {
+        ((!source.is_empty()).then_some(source), None)
+    };
+    if let Some(variable) = variable {
+        if identifiers(variable)?.len() != 1 {
+            return Err(SYNTAX);
+        }
+    } else if kind != InputKind::Wait {
+        return Err(SYNTAX);
+    }
+    Ok(Command::Input(kind, prompt, variable))
 }
 
 fn report_form(input: &str) -> Result<ReportForm<'_>, &'static str> {
@@ -429,6 +800,10 @@ fn list(input: &str) -> Result<Command<'_>, &'static str> {
     if matches!(first.to_ascii_uppercase().as_str(), "STRUCTURE" | "STRU") && rest.is_empty() {
         return Ok(Command::Structure);
     }
+    if starts_with_keyword(input, SCOPES) {
+        let (scope, tail) = scope(&first.to_ascii_uppercase(), rest)?;
+        return listing(scope, tail);
+    }
     listing(Scope::All, input)
 }
 
@@ -437,17 +812,7 @@ fn display(input: &str) -> Result<Command<'_>, &'static str> {
     let (scope, tail) = match first.to_ascii_uppercase().as_str() {
         "STRUCTURE" | "STRU" if rest.is_empty() => return Ok(Command::Structure),
         "STATUS" | "STAT" => return Ok(Command::Status(filename(rest)?)),
-        "ALL" => (Scope::All, rest),
-        "NEXT" | "RECORD" | "RECO" => {
-            let (number, tail) = word(rest);
-            let number = number.parse().map_err(|_| SYNTAX)?;
-            let scope = if first.eq_ignore_ascii_case("NEXT") {
-                Scope::Next(number)
-            } else {
-                Scope::Record(number)
-            };
-            (scope, tail)
-        }
+        keyword if starts_with_keyword(input, SCOPES) => scope(keyword, rest)?,
         _ => (Scope::Current, input),
     };
     listing(scope, tail)
@@ -495,6 +860,61 @@ fn filter(input: &str) -> Result<Option<&str>, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aggregate_grammar_keeps_nested_commas_and_clause_names_in_literals() {
+        let request = aggregate(
+            "IIF(NAME = 'TO FOR', QTY, 0), PRICE REST FOR QTY > 0 WHILE ACTIVE TO A, B",
+            true,
+        )
+        .unwrap();
+        assert!(request.average);
+        assert_eq!(request.columns, Some("IIF(NAME = 'TO FOR', QTY, 0), PRICE"));
+        assert!(matches!(request.scan.scope, Some(Scope::Rest)));
+        assert_eq!(request.scan.filter, Some("QTY > 0"));
+        assert_eq!(request.scan.while_true, Some("ACTIVE"));
+        assert_eq!(request.variables, Some(vec!["A", "B"]));
+        for invalid in [
+            "QTY NEXT",
+            "QTY ALL REST",
+            "FOR TO N",
+            "QTY TO N,",
+            "QTY WHILE",
+        ] {
+            assert!(aggregate(invalid, false).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn transfer_grammar_checks_clauses_and_delimiter_width() {
+        assert!(matches!(
+            Command::parse(
+                "COPY TO 'A B.csv' FIELDS NAME, QTY FOR NAME = 'TYPE' TYPE DELIMITED WITH '|'"
+            ),
+            Ok(Command::Copy {
+                file: "A B.csv",
+                format: TransferFormat::Delimited {
+                    separator: b',',
+                    quote: Some(b'|')
+                },
+                scan: Scan {
+                    filter: Some("NAME = 'TYPE'"),
+                    ..
+                },
+                ..
+            })
+        ));
+        for invalid in [
+            "APPEND FROM f TYPE SDF TYPE DELIMITED",
+            "APPEND FROM f TYPE DELIMITED WITH 'ab'",
+            "COPY TO f FIELDS NAME,",
+            "SORT TO f ON NAME/X",
+            "ACCEPT 'without destination'",
+            "STORE 1 TO A,,B",
+        ] {
+            assert!(Command::parse(invalid).is_err(), "{invalid}");
+        }
+    }
 
     #[test]
     fn relation_grammar_distinguishes_into_in_quotes_and_dbase3_commands() {

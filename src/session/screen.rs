@@ -85,6 +85,10 @@ impl Screen {
         editor.draw(&mut self.buffer, self.row, PROMPT, TEXT);
     }
 
+    pub fn input(&mut self, editor: &Editor) {
+        editor.draw(&mut self.buffer, self.row, "", TEXT);
+    }
+
     fn clear_line(&mut self) {
         self.buffer
             .clear_region(self.row, 0, self.row, COLS - 1, TEXT);

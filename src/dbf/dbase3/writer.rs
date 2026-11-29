@@ -107,25 +107,46 @@ impl Edit {
         input: &str,
     ) -> Result<(), &'static str> {
         if field.kind() == FieldType::Memo {
-            let text = encode_memo(input)?;
-            let memos = self.memos.as_ref().ok_or("DBT memo file is missing")?;
-            let pointer = if text.is_empty() {
-                [b' '; 10]
-            } else {
-                let bytes = self
-                    .memo_bytes
-                    .get_or_insert_with(|| memos.bytes().to_vec());
-                dbt::append(bytes, &text)?
-            };
-            self.field(number, field, &pointer);
+            self.write_memo(number, field, &encode_memo(input)?)?;
         } else {
             self.field(number, field, &format_field(field, input)?);
         }
         Ok(())
     }
 
+    pub fn write_memo(
+        &mut self,
+        number: usize,
+        field: &Field,
+        text: &[u8],
+    ) -> Result<(), &'static str> {
+        let memos = self.memos.as_ref().ok_or("DBT memo file is missing")?;
+        let pointer = if text.is_empty() {
+            [b' '; 10]
+        } else {
+            let bytes = self
+                .memo_bytes
+                .get_or_insert_with(|| memos.bytes().to_vec());
+            dbt::append(bytes, text)?
+        };
+        self.field(number, field, &pointer);
+        Ok(())
+    }
+
     pub fn mark(&mut self, number: usize, deleted: bool) {
         self.bytes[self.header + (number - 1) * self.width] = if deleted { b'*' } else { b' ' };
+    }
+
+    pub fn empty(table: &Table<'_>) -> Self {
+        let header = table.record_range.start;
+        Self {
+            bytes: table.bytes[..header].to_vec(),
+            count: 0,
+            width: table.record_width,
+            header,
+            memos: table.memos.clone(),
+            memo_bytes: table.memos.as_ref().map(|_| dbt::empty()),
+        }
     }
 
     pub fn pack(&mut self, fields: &[Field]) -> Result<(), String> {
@@ -187,6 +208,11 @@ fn finish(mut bytes: Vec<u8>, count: usize) -> Result<Table<'static>, String> {
 }
 
 pub(crate) fn today() -> [u8; 3] {
+    let (year, month, day) = calendar_today();
+    [(year - 1900) as u8, month, day]
+}
+
+pub(crate) fn calendar_today() -> (u16, u8, u8) {
     let days = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -203,7 +229,7 @@ pub(crate) fn today() -> [u8; 3] {
     let day = day_of_year - (153 * month + 2) / 5 + 1;
     let month = (month + 2) % 12 + 1;
     let year = era * 400 + year_of_era + u64::from(month <= 2);
-    [(year - 1900) as u8, month as u8, day as u8]
+    (year as u16, month as u8, day as u8)
 }
 
 pub(crate) fn encode(text: &str) -> Result<Vec<u8>, &'static str> {
@@ -313,6 +339,10 @@ fn valid_date(text: &str) -> bool {
     let year: u16 = text[..4].parse().expect("year digits");
     let month: u8 = text[4..6].parse().expect("month digits");
     let day: u8 = text[6..].parse().expect("day digits");
+    valid_calendar_date(year, month, day)
+}
+
+pub(crate) fn valid_calendar_date(year: u16, month: u8, day: u8) -> bool {
     let limit = match month {
         2 if year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400)) => {
             29

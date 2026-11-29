@@ -2,19 +2,25 @@
 
 mod assist;
 mod command;
+mod data;
 mod expression;
 mod files;
 mod fullscreen;
+mod functions;
 mod index;
+mod input;
 mod program;
 mod relation;
 mod report;
 mod screen;
+mod transfer;
 mod write;
 
+use std::collections::HashMap;
 use std::fmt::Write;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use heritage_dos_console::{ConsoleBackend, KeyCode, KeyEvent, ScreenBuffer};
 
@@ -24,6 +30,7 @@ use crate::read_input;
 use crate::runtime::dbase3::{Command as Navigation, Cursor, Position, WorkArea};
 use assist::Assist;
 use command::{Command, Scope};
+use data::scope_bounds;
 use expression::{Context, Expression, Value, decode_field, display_field, field_value};
 use fullscreen::{Action, FullScreen, RecordMode};
 use program::Operation;
@@ -42,7 +49,10 @@ const HELP: &[&str] = &[
     "DELETE | RECALL [RECORD n | ALL | FOR expr]   PACK",
     "REPLACE field WITH expr [FOR expr]",
     "INDEX ON expr TO file   USE table INDEX file   SET INDEX TO [file]",
-    "SEEK expr   ? FOUND()   MODIFY COMMAND file   DO file",
+    "SEEK expr   FIND literal   ? FOUND()   MODIFY COMMAND file   DO file",
+    "SET FILTER TO [expr]   SUM [exprs] [TO vars]   AVERAGE [exprs] [TO vars]",
+    "COPY TO file   APPEND FROM file   SORT TO file ON field   ZAP",
+    "STORE expr TO vars   WAIT [prompt] [TO var]   ACCEPT | INPUT [prompt] TO var",
     "SELECT n | A..J | alias   ? ALIAS()   ASSIST (F2)",
     "SET RELATION TO [expr INTO alias]   CREATE | MODIFY REPORT name",
     "REPORT FORM name [HEADING text] [FOR expr] [PLAIN] [NOEJECT] [TO FILE file]",
@@ -79,6 +89,7 @@ struct AreaState {
     locate: Option<Expression>,
     found: bool,
     relation: Option<Relation>,
+    filter: Option<Expression>,
 }
 
 /// A DOS session with a selected work area.
@@ -87,6 +98,8 @@ pub struct Session {
     profile: Profile,
     areas: [AreaState; WORK_AREA_COUNT],
     selected: usize,
+    variables: HashMap<String, Arc<Value>>,
+    pending_input: Option<input::Pending>,
     assist: Option<Assist>,
     fullscreen: Option<FullScreen>,
     report_output: Option<report::Output>,
@@ -119,6 +132,8 @@ impl Session {
             profile,
             areas: Default::default(),
             selected: 0,
+            variables: HashMap::new(),
+            pending_input: None,
             assist: None,
             fullscreen: None,
             report_output: None,
@@ -161,6 +176,8 @@ impl Session {
         {
             self.fullscreen = None;
             self.finish();
+        } else if let Some(pending) = self.pending_input.take() {
+            self.input_key(pending, key);
         } else if let Some(mut screen) = self.fullscreen.take() {
             match screen.key(key, self.area().ok()) {
                 Action::Stay => self.fullscreen = Some(screen),
@@ -207,6 +224,7 @@ impl Session {
     fn finish(&mut self) {
         self.assist = None;
         self.report_output = None;
+        self.pending_input = None;
         self.finished = true;
         self.screen.buffer.set_cursor_visible(false);
     }
@@ -225,7 +243,11 @@ impl Session {
             return;
         }
         if !self.finished {
-            self.screen.prompt(&self.editor);
+            if let Some(pending) = &self.pending_input {
+                self.screen.input(&pending.editor);
+            } else {
+                self.screen.prompt(&self.editor);
+            }
         }
         if self.screen.status_enabled() {
             let status =
@@ -283,10 +305,39 @@ impl Session {
                 filter,
             } => self.replace(field, value, filter)?,
             Command::Pack => self.pack()?,
+            Command::Zap => self.zap()?,
+            Command::SetFilter(source) => self.set_filter(source)?,
+            Command::Aggregate(request) => self.aggregate(request)?,
+            Command::Copy {
+                file,
+                fields,
+                scan,
+                format,
+            } => self.copy_to(file, fields, scan, format)?,
+            Command::AppendFrom {
+                file,
+                filter,
+                format,
+            } => self.append_from(file, filter, format)?,
+            Command::Sort {
+                file,
+                field,
+                descending,
+                filter,
+            } => self.sort_to(file, field, descending, filter)?,
+            Command::Store(source, names) => {
+                let value = Arc::new(self.evaluate(source)?);
+                for name in names {
+                    self.variables
+                        .insert(name.to_ascii_uppercase(), Arc::clone(&value));
+                }
+            }
+            Command::Input(kind, prompt, name) => self.start_input(kind, prompt, name)?,
             Command::Index { expression, file } => self.create_index(expression, file)?,
             Command::SetIndex(name) => self.set_index(name)?,
             Command::SetRelation(relation) => self.set_relation(relation)?,
             Command::Seek(value) => self.seek(value)?,
+            Command::Find(value) => self.find_literal(value)?,
             Command::Modify(name) => self.modify(name)?,
             Command::Do(name) => self.open_program(name)?,
             Command::Navigate(Navigation::SetDeleted(enabled)) => {
@@ -303,12 +354,7 @@ impl Session {
                 self.hide_deleted = enabled;
                 self.sync_relation()?;
             }
-            Command::Navigate(movement) => {
-                let result = self.area_mut()?.execute(movement);
-                let related = self.sync_relation();
-                result.map_err(|error| error.to_string())?;
-                related?;
-            }
+            Command::Navigate(movement) => self.navigate(movement)?,
             Command::SetStatus(enabled) => self.screen.set_status(enabled),
             Command::SetHeading(enabled) => self.heading = enabled,
             Command::List {
@@ -467,6 +513,7 @@ impl Session {
     fn run_programs(&mut self) {
         while !self.finished
             && self.fullscreen.is_none()
+            && self.pending_input.is_none()
             && self.report_output.is_none()
             && self.assist.is_none()
         {
@@ -484,6 +531,9 @@ impl Session {
             } else {
                 self.execute_operation(operation)
             };
+            if let Some(pending) = &mut self.pending_input {
+                pending.program_line = Some(line);
+            }
             if let Err(error) = result {
                 let path = &self.programs[depth - 1].path;
                 let file = file_name(path);
@@ -519,7 +569,7 @@ impl Session {
         columns: Option<&str>,
         filter: Option<&str>,
     ) -> Result<(), &'static str> {
-        let work = WorkAreas::new(&self.areas, self.selected);
+        let work = WorkAreas::new(&self.areas, self.selected, &self.variables, &self.directory);
         let area = &work.open().ok_or(NO_TABLE)?.area;
         let table = area.table();
         let columns = columns
@@ -528,18 +578,7 @@ impl Session {
         let filter = filter
             .map(|source| Expression::parse(source, table.fields()))
             .transpose()?;
-        let count = table.record_count();
-        let cursor = area.cursor();
-        let (start, limit, physical) = match scope {
-            Scope::All => (0, usize::MAX, false),
-            Scope::Next(limit) => (area.rank(cursor.recno), limit, false),
-            Scope::Current if cursor.eof => return Err("End of file encountered"),
-            Scope::Current => (area.rank(cursor.recno), 1, true),
-            Scope::Record(number) if number == 0 || number > count => {
-                return Err("Record is out of range");
-            }
-            Scope::Record(number) => (area.rank(number), 1, true),
-        };
+        let (start, limit, physical) = scope_bounds(area, scope)?;
         if self.heading {
             let heading = match &columns {
                 Some(columns) => format!(
@@ -557,14 +596,18 @@ impl Session {
         }
         let mut last_displayed = None;
         let mut displayed = 0;
-        let records = area
-            .ordered_records()
-            .skip(start)
-            .filter(|record| physical || area.is_visible(record))
-            .take(limit);
-        for record in records {
-            let context = work.scan_context(&record)?;
-            if matches_filter(filter.as_ref(), &context)? {
+        let mut checked = 0;
+        for record in area.ordered_records().skip(start) {
+            if checked == limit {
+                break;
+            }
+            let context = work.visible_context(&record, physical)?;
+            if physical || context.is_some() {
+                checked += 1;
+            }
+            if let Some(context) = context
+                && matches_filter(filter.as_ref(), &context)?
+            {
                 let row = match &columns {
                     Some(columns) => projected_row(columns, &context, &record, off)?,
                     None => row(table.fields(), &record, off),
@@ -577,7 +620,7 @@ impl Session {
 
         let area = self.area_mut()?;
         match scope {
-            Scope::All => area.move_to_eof(),
+            Scope::All | Scope::Rest => area.move_to_eof(),
             Scope::Next(limit) if displayed < limit => area.move_to_eof(),
             Scope::Next(_) | Scope::Record(_) => {
                 if let Some(number) = last_displayed {
@@ -681,8 +724,10 @@ impl Session {
             .map(|source| Expression::parse(source, table.fields()))
             .transpose()?;
         let mut matches = 0;
-        for record in table.records().filter(|record| area.is_visible(record)) {
-            if matches_filter(filter.as_ref(), &work.scan_context(&record)?)? {
+        for record in table.records() {
+            if let Some(context) = work.visible_context(&record, false)?
+                && matches_filter(filter.as_ref(), &context)?
+            {
                 matches += 1;
             }
         }
@@ -707,11 +752,16 @@ impl Session {
             count: area.map_or(0, |area| area.table().record_count()),
             found: self.areas[self.selected].found,
             work: Some(work),
+            type_depth: 0,
         })
     }
 
     fn work(&self) -> WorkAreas<'_> {
-        WorkAreas::new(&self.areas, self.selected)
+        self.work_in(self.selected)
+    }
+
+    fn work_in(&self, selected: usize) -> WorkAreas<'_> {
+        WorkAreas::new(&self.areas, selected, &self.variables, &self.directory)
     }
 
     fn dir(&mut self) -> Result<(), String> {
@@ -742,12 +792,10 @@ fn find(
     expression: &Expression,
     work: WorkAreas<'_>,
 ) -> Result<Option<usize>, &'static str> {
-    for record in area
-        .ordered_records()
-        .skip(skip)
-        .filter(|record| area.is_visible(record))
-    {
-        if matches_filter(Some(expression), &work.scan_context(&record)?)? {
+    for record in area.ordered_records().skip(skip) {
+        if let Some(context) = work.visible_context(&record, false)?
+            && matches_filter(Some(expression), &context)?
+        {
             return Ok(Some(record.number()));
         }
     }
@@ -769,14 +817,23 @@ struct WorkAreas<'a> {
     areas: &'a [AreaState; WORK_AREA_COUNT],
     selected: usize,
     positions: [Option<Position>; WORK_AREA_COUNT],
+    variables: &'a HashMap<String, Arc<Value>>,
+    directory: &'a Path,
 }
 
 impl<'a> WorkAreas<'a> {
-    fn new(areas: &'a [AreaState; WORK_AREA_COUNT], selected: usize) -> Self {
+    fn new(
+        areas: &'a [AreaState; WORK_AREA_COUNT],
+        selected: usize,
+        variables: &'a HashMap<String, Arc<Value>>,
+        directory: &'a Path,
+    ) -> Self {
         Self {
             areas,
             selected,
             positions: [None; WORK_AREA_COUNT],
+            variables,
+            directory,
         }
     }
 
@@ -835,6 +892,7 @@ impl<'a> WorkAreas<'a> {
                     Ok(match field.kind() {
                         FieldType::Numeric => Value::Number(0.0),
                         FieldType::Logical => Value::Logical(false),
+                        FieldType::Date => Value::Date(Default::default()),
                         _ => Value::Text(String::new()),
                     })
                 }
@@ -866,6 +924,7 @@ impl<'a> WorkAreas<'a> {
                 .record_count(),
             found: self.areas[self.selected].found,
             work: Some(self),
+            type_depth: 0,
         }
     }
 }

@@ -21,7 +21,7 @@ pub(super) fn named_path(directory: &Path, name: &str, extension: &str) -> io::R
     Ok(path)
 }
 
-fn with_extension(directory: &Path, name: &str, extension: &str) -> io::Result<PathBuf> {
+pub(super) fn with_extension(directory: &Path, name: &str, extension: &str) -> io::Result<PathBuf> {
     let mut path = directory.join(name);
     if path.extension().is_none() && !path.set_extension(extension) {
         return Err(io::Error::new(

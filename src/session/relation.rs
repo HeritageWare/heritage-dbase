@@ -23,7 +23,7 @@ impl Session {
         };
         let expression = Expression::parse(source, self.area()?.table().fields())?;
         let target = area_number(&self.areas, alias)?;
-        let child = WorkAreas::new(&self.areas, target);
+        let child = self.work_in(target);
         child.open().ok_or(NO_TABLE)?;
         if target == self.selected || child.related_areas().any(|area| area == self.selected) {
             return Err("Circular work area relation");
